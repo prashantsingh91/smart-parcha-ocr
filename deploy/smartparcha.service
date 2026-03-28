@@ -1,0 +1,26 @@
+# Single systemd service for RxLens (backend + frontend).
+# Install:
+#   sudo cp deploy/smartparcha.service /etc/systemd/system/
+#   sudo sed -i "s|/home/psingh/medgemma/smartparcha-live|$(cd deploy/.. && pwd)|g" /etc/systemd/system/smartparcha.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable smartparcha
+#   sudo systemctl start smartparcha
+# Or use deploy/install-service.sh
+
+[Unit]
+Description=RxLens (SmartParcha) - backend + frontend
+After=network.target
+
+[Service]
+Type=simple
+User=psingh
+Group=psingh
+WorkingDirectory=/home/psingh/medgemma/smartparcha-live
+ExecStart=/home/psingh/medgemma/smartparcha-live/deploy/start-smartparcha.sh
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
