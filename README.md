@@ -1,0 +1,1 @@
+# smart-parcha-ocr
