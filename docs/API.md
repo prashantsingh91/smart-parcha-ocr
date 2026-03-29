@@ -284,12 +284,16 @@ Each element of `pages`:
 
 All structured state (WebSocket `structured_state` and `POST /consultations/end` `state`) uses the same flat key set. Values are strings; empty string `""` means not found or leave blank.
 
+**List formatting:** When multiple items apply to one field (e.g. several medicines, tests, or complaints), the model returns a **single string** with items separated by **`, `** (comma + space).
+
+**Medications:** Each entry should include **drug name and dosage/schedule** when visible (handwriting, print, or simple drawings such as circles/tallies used as dose cues). The model normalizes to standard drug names when confident; uncertain or non-standard names may be suffixed with ` [unverified]` for review.
+
 | Key                        | Description                    |
 |----------------------------|--------------------------------|
 | `chief_complaints`         | Chief complaints               |
 | `medical_history`          | Medical history                |
 | `diagnosis`                | Diagnosis                      |
-| `medications`              | Medications                    |
+| `medications`              | Prescribed meds (comma-separated; include dose/frequency) |
 | `tests_required`           | Tests required                 |
 | `imaging_required`         | Imaging required               |
 | `vaccines_required`        | Vaccines required              |

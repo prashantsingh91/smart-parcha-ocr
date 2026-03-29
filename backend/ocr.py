@@ -20,8 +20,23 @@ CONSULTATION_JSON_SHAPE = "{\n  " + ",\n  ".join(
     f'"{k}": ""' for k in CONSULTATION_FIELDS
 ) + "\n}"
 
-# Fallback chain for production OCR; keep stable model IDs only.
+# Fallback chain if primary model fails
 FALLBACK_MODELS = ("gemini-2.5-flash-lite", "gemini-2.5-pro")
+
+_EXTRACTION_RULES = """
+Formatting (all fields):
+- Each JSON value is a single string. If multiple distinct items apply to a field (several medicines, tests, diagnoses, complaints, referrals, etc.), join them with ", " (comma + space). No bullet lists or line breaks inside values.
+
+Medications (and previous_medications when relevant):
+- For every prescribed drug, capture name plus dose and schedule whenever visible (handwriting or print), e.g. "Paracetamol 500 mg TDS", "Amoxicillin-clavulanate 625 mg twice daily".
+- Dosage may appear as drawings near the drug: circles, rings, ticks, underlines, tallies, or arrows. Treat these as dosage/frequency cues: infer a plain-language regimen when reasonable and note uncertainty, e.g. "once daily (inferred from single circle beside name)"; if you cannot infer, describe the mark literally, e.g. "Ibuprofen — two circles drawn next to name".
+- Use standard/generic or common brand names only when you are confident the text refers to a real pharmaceutical. If the name is unclear, non-standard, or unlikely to be a real drug, transcribe exactly as written and suffix " [unverified]" for human review. Do not invent drugs or doses not supported by the page.
+
+Other clinical lists (tests_required, imaging_required, diagnosis, chief_complaints, vaccines_required, etc.):
+- Same rule: multiple items → one comma-separated string.
+
+Use "" only when the field is absent or unreadable. Do not hallucinate content.
+"""
 
 
 def _pdf_bytes_to_pil_rgb(pdf_bytes: bytes) -> Image.Image:
@@ -87,7 +102,6 @@ def _call_gemini(model_name: str, pdf_bytes: bytes, prompt: str, api_key: str) -
         if getattr(response, "prompt_feedback", None):
             msg += f" Prompt feedback: {response.prompt_feedback}"
         raise RuntimeError(msg)
-    # response.text raises ValueError if content was blocked — catch it explicitly
     try:
         text = response.text or ""
     except Exception as e:
@@ -119,6 +133,7 @@ Field meanings: Chief Complaints, Medical History, Diagnosis, Medications, Tests
 Imaging Required, Vaccines Required, Women's Health, Chronic Illness & Lifestyle,
 Previous Medications, Previous Medical Procedure, Allergy Details, Family History,
 Advice, Next Visit in, Refer to Doctor, Refer to Hospital.
+""" + _EXTRACTION_RULES + """
 
 Return nothing but this JSON."""
 
@@ -186,6 +201,7 @@ Extract from the image and return a JSON object with the same keys, all string v
 
 JSON shape (all values are strings):
 {CONSULTATION_JSON_SHAPE}
+{_EXTRACTION_RULES}
 
 Current state:
 {previous_state_json}

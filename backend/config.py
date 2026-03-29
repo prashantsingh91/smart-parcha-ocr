@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     dhash_threshold: int = 4
     stability_frames: int = 1
-    gemini_model: str = "gemini-2.0-flash"
+    gemini_model: str = "gemini-2.5-flash"
     use_merge_state: bool = False  # True = Phase 2 (merge); False = Phase 1 (replace)
     live_structured_interval_seconds: int = 120  # periodic structured extraction during live session
 
