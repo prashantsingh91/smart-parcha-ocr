@@ -16,26 +16,60 @@ from state import CONSULTATION_FIELDS
 
 logger = logging.getLogger(__name__)
 
-CONSULTATION_JSON_SHAPE = "{\n  " + ",\n  ".join(
-    f'"{k}": ""' for k in CONSULTATION_FIELDS
-) + "\n}"
+AI_JSON_SHAPE = "{\n  " + ",\n  ".join(f'"{k}": ""' for k in CONSULTATION_FIELDS) + "\n}"
 
 # Fallback chain if primary model fails
 FALLBACK_MODELS = ("gemini-2.5-flash-lite", "gemini-2.5-pro")
 
-_EXTRACTION_RULES = """
-Formatting (all fields):
-- Each JSON value is a single string. If multiple distinct items apply to a field (several medicines, tests, diagnoses, complaints, referrals, etc.), join them with ", " (comma + space). No bullet lists or line breaks inside values.
+_AI_EXTRACTION_RULES = """
+AI (legacy) formatting:
+- Each AI field value is a single string.
+- If multiple distinct items apply to a field (several medicines, tests, diagnoses, complaints, referrals, etc.), join them with ", " (comma + space).
+- No bullet lists and no line breaks inside values.
 
-Medications (and previous_medications when relevant):
-- For every prescribed drug, capture name plus dose and schedule whenever visible (handwriting or print), e.g. "Paracetamol 500 mg TDS", "Amoxicillin-clavulanate 625 mg twice daily".
-- Dosage may appear as drawings near the drug: circles, rings, ticks, underlines, tallies, or arrows. Treat these as dosage/frequency cues: infer a plain-language regimen when reasonable and note uncertainty, e.g. "once daily (inferred from single circle beside name)"; if you cannot infer, describe the mark literally, e.g. "Ibuprofen — two circles drawn next to name".
-- Use standard/generic or common brand names only when you are confident the text refers to a real pharmaceutical. If the name is unclear, non-standard, or unlikely to be a real drug, transcribe exactly as written and suffix " [unverified]" for human review. Do not invent drugs or doses not supported by the page.
+Medication dosage guidance (for AI.medications and AI.previous_medications):
+- Capture drug name plus dose and schedule whenever visible (handwriting or print), e.g. "Paracetamol 500 mg TDS".
+- Dosage may appear as drawings near the drug: circles, rings, ticks, underlines, tallies, or arrows. Treat these as dosage/frequency cues:
+  - infer a plain-language regimen when reasonable and note uncertainty, e.g. "once daily (inferred from single circle beside name)";
+  - if you cannot infer, describe the mark literally, e.g. "Ibuprofen — two circles drawn next to name".
+- Use standard/generic or common brand names only when you are confident the text refers to a real pharmaceutical.
+  - If unclear/non-standard/unlikely: transcribe exactly as written and suffix " [unverified]".
+- Do not invent drugs or doses not supported by the page.
+"""
 
-Other clinical lists (tests_required, imaging_required, diagnosis, chief_complaints, vaccines_required, etc.):
-- Same rule: multiple items → one comma-separated string.
+_VISITPAD_RULES = """
+visitpad (structured) formatting:
+- Return an object under key "visitpad". Omit any section keys you cannot populate (Option A).
+- For array sections: include the key only if there is at least one valid row.
+- Mandatory-row rule: if a row is non-empty but missing any mandatory fields, do NOT output that row at all.
+- Do not invent IDs. Use plain text strings for medicine/test refs if ID is unknown.
+"""
 
-Use "" only when the field is absent or unreadable. Do not hallucinate content.
+_VISITPAD_SCHEMA = """
+visitpad object shape (include only sections you can fill):
+{
+  "prescription": {
+    "vitals": { "bloodPressure": {"systolic": 0, "diastolic": 0}, "pulseRate": 0, "temperature": 0, "oxygenSaturation": 0, "respiratoryRate": 0, "height": 0, "weight": 0, "bmi": "<text>", "rbs": "<text>" },
+    "chiefComplaints": [{"complaint":"<text>","severity":"<text>","duration":"<text>","durationUnit":"<text>","notes":"<text>"}],
+    "medicalHistory": {
+      "chronicIllness":"<text>","smokingStatus":"<text>","alcoholDrinking":"<text>","dietType":"<text>","labType":"<text>","historyOfPresentIllness":"<text>",
+      "previousMedication":[{"medicine":"<text>","type":"<text>","strength":"<text>","dose":"<text>","days":0,"frequency":"<text>","TOA":"<text>","quantity":0,"route":"<text>","method":"<text>"}],
+      "previousMedicalProcedure":[{"procedure":"<text>","date":"<date>","status":"<text>","outcome":"<text>","postProcedureFinding":"<text>"}],
+      "allergyDetails":[{"allergies":"<text>","reactions":"<text>","severity":"<text>"}],
+      "familyHistory":[{"memberName":"<text>","relationship":"<text>","condition":"<text>","status":"<text>","severity":"<text>"}]
+    },
+    "diagnosis":[{"notes":"<text>","certainty":"<text>"}],
+    "medicines":[{"medicine":"<text>","type":"<text>","dosage":"<text>","frequency":"<text>","duration":"<text>","sos":"<text>","quantity":0,"route":"<text>","method":"<text>"}],
+    "testsRequired":[{"test":"<text>","name":"<text>","byWhen":"<date-time>","instructions":"<text>","status":"<text>"}],
+    "imagingRequired":[{"name":"<text>","byWhen":"<date-time>","instructions":"<text>","status":"<text>"}],
+    "vaccinesRequired":[{"name":"<text>","byWhen":"<date-time>","instructions":"<text>","status":"<text>"}],
+    "carePlan":{"advice":"<text>","nextVisit":"<text>","nextVisitUnit":"<text>","referTo":"<text>"},
+    "physicalActivity":[{"stepsCount":0,"sleepDuration":0,"caloriesBurned":0,"exerciseType":["<text>"]}],
+    "womensHealth":{"lmp":"<date>","menarche":0,"menopause":"<text>","pregnancyStatus":"<text>","numberOfLivingChildren":0},
+    "medicalProcedure":[{"procedureName":"<text>","advisedDate":"<date-time>"}],
+    "immunizations":[{"vaccineName":"<text>","manufacturer":"<text>","lotNumber":"<text>","dateOfDose":"<date>","doseNumber":0,"nextDueDoseDate":"<date>","notes":"<text>","lastImmunizationPerformedBy":"<text>"}]
+  }
+}
 """
 
 
@@ -122,20 +156,28 @@ def extract_prescription_phase1(base64_pdf: str) -> dict[str, Any]:
     processed_pdf = preprocess_pdf(pdf_bytes)
 
     prompt = """You are an OCR system for doctor's handwritten consultation notes.
-Look at the image and extract structured information into these exact fields.
-Use empty string "" for any field not present or not readable.
+Look at the image and extract two outputs:
+1) "AI": the legacy flat consultation fields (strings, comma-separated lists).
+2) "visitpad": a structured object (Option A: omit empty sections).
+
 Return ONLY valid JSON, no markdown, no code blocks, no explanation.
 
-JSON shape (all values are strings; use "" if not found):
-""" + CONSULTATION_JSON_SHAPE + """
+"AI" JSON shape (all values are strings; use "" if not found):
+""" + AI_JSON_SHAPE + """
 
-Field meanings: Chief Complaints, Medical History, Diagnosis, Medications, Tests Required,
-Imaging Required, Vaccines Required, Women's Health, Chronic Illness & Lifestyle,
-Previous Medications, Previous Medical Procedure, Allergy Details, Family History,
-Advice, Next Visit in, Refer to Doctor, Refer to Hospital.
-""" + _EXTRACTION_RULES + """
+Rules:
+""" + _AI_EXTRACTION_RULES + """
+""" + _VISITPAD_RULES + """
 
-Return nothing but this JSON."""
+visitpad schema reference:
+""" + _VISITPAD_SCHEMA + """
+
+Output JSON shape:
+{
+  "AI": <object matching the AI shape>,
+  "visitpad": <object matching visitpad schema, or omit if nothing found>
+}
+"""
 
     models_to_try = [settings.gemini_model] + [m for m in FALLBACK_MODELS if m != settings.gemini_model]
     last_error = None
@@ -161,19 +203,18 @@ def _parse_json_response(text: str) -> dict[str, Any]:
         if m:
             raw = m.group(1).strip()
             try:
-                return _normalize_consultation_extraction(json.loads(raw))
+                return _normalize_extraction(json.loads(raw))
             except json.JSONDecodeError:
                 continue
     try:
-        return _normalize_consultation_extraction(json.loads(text))
+        return _normalize_extraction(json.loads(text))
     except json.JSONDecodeError:
-        out = {f: "" for f in CONSULTATION_FIELDS}
-        out["parse_error"] = text[:500]
+        out = {"AI": {f: "" for f in CONSULTATION_FIELDS}, "visitpad": {}}
+        out["AI"]["parse_error"] = text[:500]
         return out
 
 
-def _normalize_consultation_extraction(parsed: dict[str, Any]) -> dict[str, Any]:
-    """Ensure only CONSULTATION_FIELDS exist with string values (for phase1/phase2)."""
+def _normalize_ai(parsed: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k in CONSULTATION_FIELDS:
         v = parsed.get(k)
@@ -183,6 +224,151 @@ def _normalize_consultation_extraction(parsed: dict[str, Any]) -> dict[str, Any]
             out[k] = v.strip()
         else:
             out[k] = str(v).strip() if v else ""
+    return out
+
+
+def _is_non_empty(v: Any) -> bool:
+    if v is None:
+        return False
+    if isinstance(v, str):
+        return bool(v.strip())
+    if isinstance(v, (int, float)):
+        return True
+    if isinstance(v, list):
+        return any(_is_non_empty(x) for x in v)
+    if isinstance(v, dict):
+        return any(_is_non_empty(x) for x in v.values())
+    return True
+
+
+def _clean_visitpad(visitpad: dict[str, Any]) -> dict[str, Any]:
+    """
+    Option A enforcement: omit empty sections; drop rows missing mandatory fields.
+    This is a best-effort validator to keep API output consistent even if model deviates.
+    """
+    if not isinstance(visitpad, dict):
+        return {}
+    prescription = visitpad.get("prescription")
+    if not isinstance(prescription, dict):
+        return {}
+
+    def clean_list(name: str, rows: Any, required: tuple[str, ...]) -> list[dict[str, Any]]:
+        if not isinstance(rows, list):
+            return []
+        out_rows: list[dict[str, Any]] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            if not any(_is_non_empty(v) for v in r.values()):
+                continue
+            if any(not _is_non_empty(r.get(k)) for k in required):
+                continue
+            out_rows.append(r)
+        return out_rows
+
+    cleaned: dict[str, Any] = {}
+    # Optional vitals: keep only if any non-empty inside
+    vitals = prescription.get("vitals")
+    if isinstance(vitals, dict) and _is_non_empty(vitals):
+        cleaned["vitals"] = vitals
+
+    chief = clean_list("chiefComplaints", prescription.get("chiefComplaints"), ("complaint", "severity", "duration", "durationUnit"))
+    if chief:
+        cleaned["chiefComplaints"] = chief
+
+    mh = prescription.get("medicalHistory")
+    if isinstance(mh, dict) and _is_non_empty(mh):
+        mh_clean: dict[str, Any] = {}
+        # strings
+        for k in ("chronicIllness","smokingStatus","alcoholDrinking","dietType","labType","historyOfPresentIllness"):
+            if _is_non_empty(mh.get(k)):
+                mh_clean[k] = mh.get(k)
+        prev_med = clean_list("previousMedication", mh.get("previousMedication"), ("medicine",))
+        if prev_med:
+            mh_clean["previousMedication"] = prev_med
+        prev_proc = clean_list("previousMedicalProcedure", mh.get("previousMedicalProcedure"), ("procedure",))
+        if prev_proc:
+            mh_clean["previousMedicalProcedure"] = prev_proc
+        allergies = clean_list("allergyDetails", mh.get("allergyDetails"), ("allergies","reactions","severity"))
+        if allergies:
+            mh_clean["allergyDetails"] = allergies
+        fam = clean_list("familyHistory", mh.get("familyHistory"), ("condition",))
+        if fam:
+            mh_clean["familyHistory"] = fam
+        if mh_clean:
+            cleaned["medicalHistory"] = mh_clean
+
+    diagnosis = clean_list("diagnosis", prescription.get("diagnosis"), ("notes","certainty"))
+    if diagnosis:
+        cleaned["diagnosis"] = diagnosis
+
+    meds = clean_list("medicines", prescription.get("medicines"), ("medicine","type","dosage","frequency","duration","quantity","route","method"))
+    if meds:
+        cleaned["medicines"] = meds
+
+    tests = clean_list("testsRequired", prescription.get("testsRequired"), ("test",))
+    if tests:
+        cleaned["testsRequired"] = tests
+
+    imaging = clean_list("imagingRequired", prescription.get("imagingRequired"), ("name","status"))
+    if imaging:
+        cleaned["imagingRequired"] = imaging
+
+    vaccines = clean_list("vaccinesRequired", prescription.get("vaccinesRequired"), ("name","status"))
+    if vaccines:
+        cleaned["vaccinesRequired"] = vaccines
+
+    care = prescription.get("carePlan")
+    if isinstance(care, dict) and _is_non_empty(care):
+        care_clean = {k: care.get(k) for k in ("advice","nextVisit","nextVisitUnit","referTo") if _is_non_empty(care.get(k))}
+        if care_clean:
+            cleaned["carePlan"] = care_clean
+
+    pa = prescription.get("physicalActivity")
+    if isinstance(pa, list):
+        pa_clean = [r for r in pa if isinstance(r, dict) and any(_is_non_empty(v) for v in r.values())]
+        if pa_clean:
+            cleaned["physicalActivity"] = pa_clean
+
+    wh = prescription.get("womensHealth")
+    if isinstance(wh, dict) and _is_non_empty(wh):
+        cleaned["womensHealth"] = wh
+
+    mp = clean_list("medicalProcedure", prescription.get("medicalProcedure"), ("procedureName","advisedDate"))
+    if mp:
+        cleaned["medicalProcedure"] = mp
+
+    imm = prescription.get("immunizations")
+    if isinstance(imm, list):
+        imm_clean = [r for r in imm if isinstance(r, dict) and any(_is_non_empty(v) for v in r.values())]
+        if imm_clean:
+            cleaned["immunizations"] = imm_clean
+
+    if not cleaned:
+        return {}
+    return {"prescription": cleaned}
+
+
+def _normalize_extraction(parsed: Any) -> dict[str, Any]:
+    """
+    Normalize model output to: { "AI": {<consultation_fields>}, "visitpad": {..} }
+    Back-compat: if model returns the legacy flat dict, we treat it as AI.
+    """
+    if not isinstance(parsed, dict):
+        return {"AI": {f: "" for f in CONSULTATION_FIELDS}, "visitpad": {}}
+
+    ai_raw = parsed.get("AI")
+    if not isinstance(ai_raw, dict):
+        # legacy response: fields at top-level
+        ai_raw = parsed
+    ai = _normalize_ai(ai_raw)
+
+    visitpad_raw = parsed.get("visitpad")
+    visitpad = _clean_visitpad(visitpad_raw) if isinstance(visitpad_raw, dict) else {}
+
+    out: dict[str, Any] = {"AI": ai}
+    if visitpad:
+        out["visitpad"] = visitpad
     return out
 
 
@@ -196,17 +382,32 @@ def extract_prescription_phase2(base64_pdf: str, previous_state_json: str) -> di
     processed_pdf = preprocess_pdf(pdf_bytes)
 
     prompt = f"""You are an OCR system for doctor's handwritten consultation notes.
-Below is the CURRENT extracted state. Only ADD or UPDATE field values from the image; do not remove or clear existing text.
-Extract from the image and return a JSON object with the same keys, all string values. Use "" only for fields that have no new information.
+Below is the CURRENT extracted state. Only ADD or UPDATE; do not remove/clear existing information.
+Return ONLY valid JSON, no markdown, no code blocks, no explanation.
 
-JSON shape (all values are strings):
-{CONSULTATION_JSON_SHAPE}
-{_EXTRACTION_RULES}
+You must return two outputs:
+1) "AI": the legacy flat consultation fields (strings, comma-separated lists).
+2) "visitpad": a structured object (Option A: omit empty sections).
 
-Current state:
+"AI" JSON shape (all values are strings; use "" if not found):
+{AI_JSON_SHAPE}
+
+Rules:
+{_AI_EXTRACTION_RULES}
+{_VISITPAD_RULES}
+
+visitpad schema reference:
+{_VISITPAD_SCHEMA}
+
+Current state (for context; do not clear it):
 {previous_state_json}
 
-Return ONLY valid JSON, no markdown, no explanation."""
+Output JSON shape:
+{{
+  "AI": <object matching the AI shape>,
+  "visitpad": <object matching visitpad schema, or omit if nothing found>
+}}
+"""
 
     models_to_try = [settings.gemini_model] + [m for m in FALLBACK_MODELS if m != settings.gemini_model]
     last_error = None

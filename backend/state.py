@@ -26,9 +26,12 @@ CONSULTATION_FIELDS = [
     "refer_to_hospital",
 ]
 
-# Default structure for extraction: flat string fields + new_additions for merge tracking
-DEFAULT_STATE = {f: "" for f in CONSULTATION_FIELDS}
-DEFAULT_STATE["new_additions"] = []
+# Default structure for extraction: AI (legacy flat fields) + visitpad (structured) + new_additions
+DEFAULT_STATE = {
+    "AI": {f: "" for f in CONSULTATION_FIELDS},
+    "visitpad": {},
+    "new_additions": [],
+}
 
 DEFAULT_CONTROL_STATE = {
     "ocr_enabled": True,
@@ -42,9 +45,11 @@ _controls: dict[str, dict[str, Any]] = {}
 
 
 def _fresh_structured_state() -> dict[str, Any]:
-    out = {f: "" for f in CONSULTATION_FIELDS}
-    out["new_additions"] = []
-    return out
+    return {
+        "AI": {f: "" for f in CONSULTATION_FIELDS},
+        "visitpad": {},
+        "new_additions": [],
+    }
 
 
 def _ensure_control(session_id: str) -> dict[str, Any]:
@@ -119,9 +124,13 @@ def get_state(session_id: str) -> dict[str, Any]:
 def set_state_phase1(session_id: str, extraction: dict[str, Any]) -> dict[str, Any]:
     """Phase 1: replace state with latest extraction (no merge)."""
     state = _fresh_structured_state()
+    ai = extraction.get("AI") if isinstance(extraction.get("AI"), dict) else extraction
     for k in CONSULTATION_FIELDS:
-        v = extraction.get(k)
-        state[k] = (v.strip() if isinstance(v, str) else str(v or "")) if v else ""
+        v = (ai or {}).get(k)
+        state["AI"][k] = (v.strip() if isinstance(v, str) else str(v or "")) if v else ""
+    visitpad = extraction.get("visitpad") if isinstance(extraction.get("visitpad"), dict) else None
+    if visitpad:
+        state["visitpad"] = visitpad
     _states[session_id] = state
     return state.copy()
 
@@ -133,13 +142,20 @@ def merge_extraction(session_id: str, extraction: dict[str, Any]) -> dict[str, A
     """
     current = get_state(session_id)
     new_additions = []
+    current_ai = current.get("AI") if isinstance(current.get("AI"), dict) else {}
+    ai = extraction.get("AI") if isinstance(extraction.get("AI"), dict) else extraction
     for k in CONSULTATION_FIELDS:
-        v = extraction.get(k)
+        v = (ai or {}).get(k)
         val = (v.strip() if isinstance(v, str) else str(v or "")) if v else ""
-        cur = (current.get(k) or "").strip()
+        cur = (current_ai.get(k) or "").strip()
         if val and val != cur:
-            current[k] = val
+            current_ai[k] = val
             new_additions.append({"field": k, "value": val})
+    current["AI"] = current_ai
+
+    visitpad = extraction.get("visitpad") if isinstance(extraction.get("visitpad"), dict) else None
+    if visitpad:
+        current["visitpad"] = visitpad
     current["new_additions"] = new_additions
     _states[session_id] = current
     return current.copy()

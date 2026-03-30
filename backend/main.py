@@ -124,18 +124,21 @@ async def ingest_frame(body: IngestFrameRequest, force: int = 0):
     try:
         base64_pdf = normalize_frame_to_base64_pdf(body.frame)
     except Exception as e:
-        return {"status": "error", "detail": f"invalid_frame: {e}"}
+        return {"success": False, "message": f"invalid_frame: {e}", "data": {"AI": {},}}
 
     allowed, reason, revision = begin_ocr_job(session_id)
     if not allowed:
-        return {"status": reason, "control": get_control(session_id)}
+        state = get_state(session_id)
+        return {"success": True, "status": reason, "control": get_control(session_id), "data": state}
 
     try:
         if not force and not should_trigger_ocr(session_id, base64_pdf):
             return {
+                "success": True,
                 "status": "skipped",
                 "reason": "unchanged_vs_previous_two_or_unstable",
                 "control": get_control(session_id),
+                "data": get_state(session_id),
             }
 
         settings = get_settings()
@@ -150,12 +153,12 @@ async def ingest_frame(body: IngestFrameRequest, force: int = 0):
             extraction = extract_prescription_phase1(base64_pdf)
             state = set_state_phase1(session_id, extraction)
         if not should_apply_ocr_result(session_id, revision):
-            return {"status": "cancelled", "control": get_control(session_id)}
+            return {"success": True, "status": "cancelled", "control": get_control(session_id), "data": get_state(session_id)}
         _broadcast_state(session_id, state)
-        return {"status": "processed", "state": state, "control": get_control(session_id)}
+        return {"success": True, "status": "processed", "data": state, "control": get_control(session_id)}
     except Exception as e:
         logger.exception("OCR failed")
-        return {"status": "error", "detail": str(e)}
+        return {"success": False, "status": "error", "message": str(e), "data": get_state(session_id), "control": get_control(session_id)}
     finally:
         finish_ocr_job(session_id, revision)
 
@@ -185,7 +188,7 @@ async def state_stream(request: Request, session_id: str):
 @app.get("/state/json")
 def state_json(session_id: str):
     """One-shot JSON state (e.g. for polling)."""
-    return get_state(session_id)
+    return {"success": True, "data": get_state(session_id)}
 
 
 @app.get("/control")
@@ -272,9 +275,8 @@ async def ws_live(ws: WebSocket):
                     continue
                 try:
                     previous = get_state(session_id)
-                    is_empty = not any(
-                        (previous.get(f) or "").strip() for f in CONSULTATION_FIELDS
-                    )
+                    ai_prev = previous.get("AI") if isinstance(previous.get("AI"), dict) else {}
+                    is_empty = not any((ai_prev.get(f) or "").strip() for f in CONSULTATION_FIELDS)
                     if is_empty:
                         extraction = extract_prescription_phase1(pdf_b64)
                         structured_state = set_state_phase1(session_id, extraction)
@@ -417,14 +419,15 @@ async def end_consultation(body: EndConsultationRequest):
     Use this after the doctor clicks "End consultation" with the final canvas/page(s).
     """
     if not body.pages:
-        return {"status": "error", "detail": "pages_required"}
+        return {"success": False, "message": "pages_required"}
     session_id = body.session_id
     try:
         for i, page in enumerate(body.pages):
             base64_pdf = normalize_frame_to_base64_pdf(page.data_base64)
             previous = get_state(session_id)
             is_first = i == 0
-            has_any = any((previous.get(f) or "").strip() for f in CONSULTATION_FIELDS)
+            ai_prev = previous.get("AI") if isinstance(previous.get("AI"), dict) else {}
+            has_any = any((ai_prev.get(f) or "").strip() for f in CONSULTATION_FIELDS)
             if is_first and not has_any:
                 extraction = extract_prescription_phase1(base64_pdf)
                 set_state_phase1(session_id, extraction)
@@ -434,10 +437,10 @@ async def end_consultation(body: EndConsultationRequest):
                 set_state_phase2(session_id, extraction)
         final_state = get_state(session_id)
         _broadcast_state(session_id, final_state)
-        return {"status": "ok", "state": final_state}
+        return {"success": True, "data": final_state}
     except Exception as e:
         logger.exception("End consultation extraction failed")
-        return {"status": "error", "detail": str(e)}
+        return {"success": False, "message": str(e), "data": get_state(session_id)}
 
 
 if __name__ == "__main__":

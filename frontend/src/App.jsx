@@ -78,12 +78,12 @@ export default function App() {
       const result = await endConsultation(SESSION_ID, [
         { page_id: pageId, data_base64: pdfBase64, mime: 'application/pdf' },
       ])
-      if (result.status === 'ok') {
-        setStructuredState(result.state)
+      if (result?.success) {
+        setStructuredState(result.data ?? null)
         setStatus('Ended')
         wsClientRef.current?.close?.()
       } else {
-        setError(result.detail || 'End consultation failed')
+        setError(result?.message || 'End consultation failed')
         setStatus('Error')
       }
     } catch (err) {

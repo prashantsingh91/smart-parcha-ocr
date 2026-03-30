@@ -60,11 +60,13 @@ const emptyStyle = {
 }
 
 export default function ExtractedFieldsPanel({ structuredState }) {
-  const s = structuredState || {}
+  const root = structuredState || {}
+  const ai = root.AI || root || {}
+  const visitpad = root.visitpad || null
 
   return (
     <div className="panel" style={{ marginTop: 16 }}>
-      <h2 style={{ marginTop: 0 }}>Extracted fields (live)</h2>
+      <h2 style={{ marginTop: 0 }}>AI extracted fields (live)</h2>
       <div
         className="card"
         style={{
@@ -75,7 +77,7 @@ export default function ExtractedFieldsPanel({ structuredState }) {
         }}
       >
         {CONSULTATION_FIELDS.map(({ key, label, multiline }) => {
-          const value = (s[key] || '').trim()
+          const value = (ai[key] || '').trim()
           const isEmpty = !value
           return (
             <div key={key} style={fieldStyle}>
@@ -96,6 +98,37 @@ export default function ExtractedFieldsPanel({ structuredState }) {
             </div>
           )
         })}
+      </div>
+
+      <h2 style={{ marginTop: 18 }}>Visitpad fields (structured)</h2>
+      <div
+        className="card"
+        style={{
+          padding: 16,
+          background: '#fafafa',
+          borderRadius: 8,
+          border: '1px solid #e0e0e0',
+        }}
+      >
+        {!visitpad ? (
+          <div style={emptyStyle}>—</div>
+        ) : (
+          <pre
+            style={{
+              margin: 0,
+              fontSize: 12,
+              lineHeight: 1.4,
+              padding: '10px 12px',
+              borderRadius: 6,
+              border: '1px solid #ddd',
+              background: '#f8f8f8',
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+            }}
+          >
+            {JSON.stringify(visitpad, null, 2)}
+          </pre>
+        )}
       </div>
     </div>
   )

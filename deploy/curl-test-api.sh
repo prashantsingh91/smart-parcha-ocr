@@ -15,15 +15,45 @@ curl -s "$BASE/health" | head -c 500
 echo -e "\n"
 
 echo "=== 2. POST /ingest-frame (dummy PNG) ==="
-curl -s -X POST "$BASE/ingest-frame" \
+RESP2="$(curl -s -X POST "$BASE/ingest-frame" \
   -H "Content-Type: application/json" \
-  -d "{\"frame\": \"$B64\", \"session_id\": \"$SESSION\", \"timestamp\": \"$(date -Iseconds)\"}" | head -c 500
+  -d "{\"frame\": \"$B64\", \"session_id\": \"$SESSION\", \"timestamp\": \"$(date -Iseconds)\"}")"
+echo "$RESP2" | head -c 500
+echo -e "\n--- summary ---"
+python3 - <<'PY' "$RESP2"
+import json,sys
+s=sys.argv[1]
+try:
+  d=json.loads(s)
+  print("success:", d.get("success"))
+  data=d.get("data") or {}
+  print("has data.AI:", isinstance(data.get("AI"), dict))
+  print("has data.visitpad:", isinstance(data.get("visitpad"), dict))
+  print("status:", d.get("status"))
+except Exception as e:
+  print("parse_error:", e)
+PY
 echo -e "\n"
 
 echo "=== 3. POST /ingest-frame (dummy PDF) ==="
-curl -s -X POST "$BASE/ingest-frame" \
+RESP3="$(curl -s -X POST "$BASE/ingest-frame" \
   -H "Content-Type: application/json" \
-  -d "{\"frame\": \"$PDF_B64\", \"session_id\": \"$SESSION\", \"timestamp\": \"$(date -Iseconds)\"}" | head -c 500
+  -d "{\"frame\": \"$PDF_B64\", \"session_id\": \"$SESSION\", \"timestamp\": \"$(date -Iseconds)\"}")"
+echo "$RESP3" | head -c 500
+echo -e "\n--- summary ---"
+python3 - <<'PY' "$RESP3"
+import json,sys
+s=sys.argv[1]
+try:
+  d=json.loads(s)
+  print("success:", d.get("success"))
+  data=d.get("data") or {}
+  print("has data.AI:", isinstance(data.get("AI"), dict))
+  print("has data.visitpad:", isinstance(data.get("visitpad"), dict))
+  print("status:", d.get("status"))
+except Exception as e:
+  print("parse_error:", e)
+PY
 echo -e "\n"
 
 echo "=== 4. GET /state/json?session_id=$SESSION ==="
@@ -31,9 +61,23 @@ curl -s "$BASE/state/json?session_id=$SESSION" | head -c 800
 echo -e "\n"
 
 echo "=== 5. POST /consultations/end (dummy PDF) ==="
-curl -s -X POST "$BASE/consultations/end" \
+RESP5="$(curl -s -X POST "$BASE/consultations/end" \
   -H "Content-Type: application/json" \
-  -d "{\"session_id\": \"$SESSION\", \"pages\": [{\"page_id\": \"1\", \"data_base64\": \"$PDF_B64\", \"mime\": \"application/pdf\"}]}" | head -c 800
+  -d "{\"session_id\": \"$SESSION\", \"pages\": [{\"page_id\": \"1\", \"data_base64\": \"$PDF_B64\", \"mime\": \"application/pdf\"}]}")"
+echo "$RESP5" | head -c 800
+echo -e "\n--- summary ---"
+python3 - <<'PY' "$RESP5"
+import json,sys
+s=sys.argv[1]
+try:
+  d=json.loads(s)
+  print("success:", d.get("success"))
+  data=d.get("data") or {}
+  print("has data.AI:", isinstance(data.get("AI"), dict))
+  print("has data.visitpad:", isinstance(data.get("visitpad"), dict))
+except Exception as e:
+  print("parse_error:", e)
+PY
 echo -e "\n"
 
 echo "=== 6. GET /control?session_id=$SESSION ==="

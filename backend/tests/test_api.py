@@ -64,9 +64,10 @@ def test_ingest_frame_accepts_pdf(pdf_b64, session_id):
     )
     assert r.status_code == 200
     data = r.json()
-    # Accepting PDF means we don't get "invalid_frame"
-    assert "invalid_frame" not in (data.get("detail") or "")
-    assert data.get("status") in ("processed", "skipped", "error", "cancelled")
+    assert isinstance(data.get("success"), bool)
+    assert isinstance(data.get("data"), dict)
+    assert isinstance(data["data"].get("AI"), dict)
+    assert data.get("status") in ("processed", "skipped", "error", "cancelled", "busy", "stopped")
 
 
 def test_consultations_end_accepts_pdf(pdf_b64, session_id):
@@ -82,9 +83,12 @@ def test_consultations_end_accepts_pdf(pdf_b64, session_id):
     )
     assert r.status_code == 200
     data = r.json()
-    assert data.get("status") in ("ok", "error")
-    if data.get("status") == "ok":
-        assert "state" in data
+    assert isinstance(data.get("success"), bool)
+    if data["success"]:
+        assert isinstance(data.get("data"), dict)
+        assert isinstance(data["data"].get("AI"), dict)
+    else:
+        assert isinstance(data.get("message") or "", str)
 
 
 def test_frame_to_pdf_accepts_pdf(pdf_b64, session_id):
