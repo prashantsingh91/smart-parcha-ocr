@@ -42,26 +42,28 @@ visitpad (structured) formatting:
 - Always return a "visitpad" object with the full structure shown in the schema.
 - If something is not found, keep the field present but empty:
   - strings -> ""
-  - numbers -> null
+  - numbers -> 0
   - arrays -> []
   - objects -> include keys with empty values
 - Row rule: create a row whenever you can identify the primary item (e.g. a medicine name, a test name, an imaging/vaccine name, a diagnosis note, a complaint text).
-  - If other fields are not present on the page, keep them as empty defaults ("", null).
+  - If other fields are not present on the page, keep them as empty defaults ("", 0).
   - Do NOT drop a row just because some secondary fields are missing.
 - Do not invent IDs. Use plain text strings for medicine/test refs if ID is unknown.
+- Enum fields: if you can infer an enum value, use one of the allowed enum strings listed in this prompt/schema; otherwise use "" (empty string).
 """
 
 _VISITPAD_SCHEMA = """
 visitpad object shape (always include; use empty defaults if not found):
 {
   "prescription": {
-    "vitals": { "bloodPressure": {"systolic": null, "diastolic": null}, "pulseRate": null, "temperature": null, "oxygenSaturation": null, "respiratoryRate": null, "height": null, "weight": null, "bmi": "", "rbs": "" },
+    "vitals": { "bloodPressure": {"systolic": 0, "diastolic": 0}, "pulseRate": 0, "temperature": 0, "oxygenSaturation": 0, "respiratoryRate": 0, "height": 0, "weight": 0, "bmi": "", "rbs": "" },
     "chiefComplaints": [{"complaint":"<text>","severity":"<text>","duration":"<text>","durationUnit":"<text>","notes":"<text>"}],
     "medicalHistory": {
-      "chronicIllness":"<text>","smokingStatus":"<text>","alcoholDrinking":"<text>","dietType":"<text>","labType":"<text>","historyOfPresentIllness":"<text>",
+      "chronicIllness":"<text>","historyOfPresentIllness":"<text>","labType":"<text>",
+      "smokingStatus":"<text>","alcoholDrinking":"<text>","dietType":"<text>",
+      "allergyDetails":[{"allergies":"<text>","reactions":"<text>","severity":"<text>"}],
       "previousMedication":[{"medicine":"<text>","type":"<text>","strength":"<text>","dose":"<text>","days":0,"frequency":"<text>","TOA":"<text>","quantity":0,"route":"<text>","method":"<text>"}],
       "previousMedicalProcedure":[{"procedure":"<text>","date":"<date>","status":"<text>","outcome":"<text>","postProcedureFinding":"<text>"}],
-      "allergyDetails":[{"allergies":"<text>","reactions":"<text>","severity":"<text>"}],
       "familyHistory":[{"memberName":"<text>","relationship":"<text>","condition":"<text>","status":"<text>","severity":"<text>"}]
     },
     "diagnosis":[{"notes":"<text>","certainty":"<text>"}],
@@ -69,11 +71,11 @@ visitpad object shape (always include; use empty defaults if not found):
     "testsRequired":[{"test":"<text>","name":"<text>","byWhen":"<date-time>","instructions":"<text>","status":"<text>"}],
     "imagingRequired":[{"name":"<text>","byWhen":"<date-time>","instructions":"<text>","status":"<text>"}],
     "vaccinesRequired":[{"name":"<text>","byWhen":"<date-time>","instructions":"<text>","status":"<text>"}],
-    "carePlan":{"advice":"<text>","nextVisit":"<text>","nextVisitUnit":"<text>","referTo":"<text>"},
+    "carePlan":{"advice":"<text>","referTo":"<text>","nextVisit":0,"nextVisitUnit":"<text>"},
     "physicalActivity":[{"stepsCount":0,"sleepDuration":0,"caloriesBurned":0,"exerciseType":["<text>"]}],
     "womensHealth":{"lmp":"<date>","menarche":0,"menopause":"<text>","pregnancyStatus":"<text>","numberOfLivingChildren":0},
     "medicalProcedure":[{"procedureName":"<text>","advisedDate":"<date-time>"}],
-    "immunizations":[{"vaccineName":"<text>","manufacturer":"<text>","lotNumber":"<text>","dateOfDose":"<date>","doseNumber":0,"nextDueDoseDate":"<date>","notes":"<text>","lastImmunizationPerformedBy":"<text>"}]
+    "immunizations":[{"vaccineName":"<text>","manufacturer":"<text>","lotNumber":"<text>","notes":"<text>","dateOfDose":"<date>","nextDueDoseDate":"<date>","doseNumber":0,"lastImmunizationPerformedBy":"<text>"}]
   }
 }
 """
@@ -83,13 +85,13 @@ def _visitpad_template() -> dict[str, Any]:
     return {
         "prescription": {
             "vitals": {
-                "bloodPressure": {"systolic": None, "diastolic": None},
-                "pulseRate": None,
-                "temperature": None,
-                "oxygenSaturation": None,
-                "respiratoryRate": None,
-                "height": None,
-                "weight": None,
+                "bloodPressure": {"systolic": 0, "diastolic": 0},
+                "pulseRate": 0,
+                "temperature": 0,
+                "oxygenSaturation": 0,
+                "respiratoryRate": 0,
+                "height": 0,
+                "weight": 0,
                 "bmi": "",
                 "rbs": "",
             },
@@ -111,14 +113,14 @@ def _visitpad_template() -> dict[str, Any]:
             "testsRequired": [],
             "imagingRequired": [],
             "vaccinesRequired": [],
-            "carePlan": {"advice": "", "nextVisit": "", "nextVisitUnit": "", "referTo": ""},
+            "carePlan": {"advice": "", "referTo": "", "nextVisit": 0, "nextVisitUnit": ""},
             "physicalActivity": [],
             "womensHealth": {
                 "lmp": "",
-                "menarche": None,
+                "menarche": 0,
                 "menopause": "",
                 "pregnancyStatus": "",
-                "numberOfLivingChildren": None,
+                "numberOfLivingChildren": 0,
             },
             "medicalProcedure": [],
             "immunizations": [],
@@ -301,6 +303,153 @@ def _is_non_empty(v: Any) -> bool:
     return True
 
 
+def _as_number(v: Any) -> float:
+    if v is None:
+        return 0.0
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        s = v.strip()
+        if not s:
+            return 0.0
+        m = re.search(r"-?\d+(?:\.\d+)?", s)
+        if not m:
+            return 0.0
+        try:
+            return float(m.group(0))
+        except Exception:
+            return 0.0
+    return 0.0
+
+
+def _norm_str(v: Any) -> str:
+    if v is None:
+        return ""
+    if isinstance(v, str):
+        return v.strip()
+    return str(v).strip()
+
+
+def _norm_enum(
+    v: Any,
+    allowed: list[str],
+    *,
+    synonyms: dict[str, str] | None = None,
+) -> str:
+    s = _norm_str(v)
+    if not s:
+        return ""
+    key = s.casefold()
+    if synonyms and key in synonyms:
+        cand = synonyms[key]
+        return cand if cand in allowed else ""
+    for a in allowed:
+        if a.casefold() == key:
+            return a
+    return ""
+
+
+_ENUM_SEVERITY = ["mild", "moderate", "severe"]
+_ENUM_DURATION_UNIT = ["hours", "days", "weeks", "months", "years"]
+_ENUM_CHRONIC = [
+    "Type 2 Diabetes Mellitus",
+    "Hypertension",
+    "Asthma",
+    "COPD",
+    "Heart Disease",
+    "Kidney Disease",
+    "Other",
+]
+_ENUM_SMOKING = ["never", "former", "current", ""]
+_ENUM_ALCOHOL = ["Former", "Current", "Never"]
+_ENUM_DIET = ["Vegetarian", "Eggetarian", "Pescatarian", "Vegan", "Non - Vegetarian"]
+_ENUM_CERTAINTY = ["confirmed", "presumed"]
+_ENUM_MED_TYPE = ["Tab", "Cap", "Syrup", "Injection", "Ointment", "Drops"]
+_ENUM_FREQ = ["Once Daily", "Twice Daily", "Thrice Daily"]
+_FREQ_SYNONYMS = {
+    "od": "Once Daily",
+    "once daily": "Once Daily",
+    "bd": "Twice Daily",
+    "twice daily": "Twice Daily",
+    "tds": "Thrice Daily",
+    "thrice daily": "Thrice Daily",
+}
+_ENUM_SOS = ["After Meals", "Empty Stomach", "At Bedtime", "SOS"]
+_SOS_SYNONYMS = {
+    "after meals": "After Meals",
+    "post meals": "After Meals",
+    "empty stomach": "Empty Stomach",
+    "before meals": "Empty Stomach",
+    "at bedtime": "At Bedtime",
+    "hs": "At Bedtime",
+    "sos": "SOS",
+}
+_ENUM_ROUTE = ["Oral", "IV", "IM"]
+_ROUTE_SYNONYMS = {"po": "Oral", "oral": "Oral", "iv": "IV", "im": "IM"}
+_ENUM_METHOD = ["Chew", "Suck", "Swallow", "Swish and Swallow", "Swish and swallow"]
+_METHOD_SYNONYMS = {
+    "chew": "Chew",
+    "suck": "Suck",
+    "swallow": "Swallow",
+    "swish and swallow": "Swish and Swallow",
+    "swish and swallow.": "Swish and Swallow",
+}
+_ENUM_STATUS = ["pending", "completed", "cancelled"]
+_ENUM_NEXT_UNIT = ["Days", "Weeks", "Months"]
+_ENUM_MENOPAUSE = ["Not Applicable", "Perimenopause", "Postmenopause"]
+_ENUM_PREG = [
+    "No Pregnancy",
+    "Currently Pregnant",
+    "Pregnancy with Live Birth's",
+    "Pregnancy with Miscarriage",
+    "Pregnancy with Abortion",
+    "Pregnancy with Stillbirth",
+    "Other",
+]
+_ENUM_EXERCISE = [
+    "Walking",
+    "Jogging",
+    "Running",
+    "Cycling",
+    "Yoga",
+    "Gym/Weight Training",
+    "Swimming",
+    "Stretching Exercise",
+]
+_ENUM_VACCINE_NAME = [
+    "BCG",
+    "Hepatitis B",
+    "DPT (Diphtheria, Pertussis, Tetanus)",
+    "Polio (OPV/IPV)",
+    "Hib (Haemophilus influenzae type b)",
+    "PCV (Pneumococcal Conjugate Vaccine)",
+    "Rotavirus",
+    "MMR (Measles, Mumps, Rubella)",
+    "Varicella (Chickenpox)",
+    "Hepatitis A",
+    "Typhoid",
+    "Japanese Encephalitis",
+    "Meningococcal",
+    "HPV (Human Papillomavirus)",
+    "Influenza",
+    "COVID-19",
+    "Other",
+]
+_ENUM_MANUFACTURER = [
+    "Serum Institute of India",
+    "Bharat Biotech",
+    "Indian Immunologicals",
+    "Biological E",
+    "Haffkine Bio-Pharmaceutical",
+    "Panacea Biotec",
+    "Shantha Biotechnics",
+    "GSK",
+    "Sanofi Pasteur",
+    "Pfizer",
+    "Other",
+]
+
+
 def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
     """
     Always return full visitpad structure (empty defaults when not found),
@@ -334,74 +483,175 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
         bp = vitals.get("bloodPressure")
         if isinstance(bp, dict):
             if "systolic" in bp:
-                out["vitals"]["bloodPressure"]["systolic"] = bp.get("systolic")
+                out["vitals"]["bloodPressure"]["systolic"] = int(_as_number(bp.get("systolic")))
             if "diastolic" in bp:
-                out["vitals"]["bloodPressure"]["diastolic"] = bp.get("diastolic")
+                out["vitals"]["bloodPressure"]["diastolic"] = int(_as_number(bp.get("diastolic")))
         for k in ("pulseRate","temperature","oxygenSaturation","respiratoryRate","height","weight","bmi","rbs"):
             if k in vitals:
-                out["vitals"][k] = vitals.get(k)
+                if k in ("bmi", "rbs"):
+                    out["vitals"][k] = _norm_str(vitals.get(k))
+                else:
+                    out["vitals"][k] = int(_as_number(vitals.get(k)))
 
     out["chiefComplaints"] = clean_list(
         "chiefComplaints",
         prescription.get("chiefComplaints"),
         ("complaint",),
     )
+    for r in out["chiefComplaints"]:
+        r["complaint"] = _norm_str(r.get("complaint"))
+        r["severity"] = _norm_enum(r.get("severity"), _ENUM_SEVERITY)
+        r["duration"] = _norm_str(r.get("duration"))
+        r["durationUnit"] = _norm_enum(r.get("durationUnit"), _ENUM_DURATION_UNIT)
+        r["notes"] = _norm_str(r.get("notes"))
 
     mh = prescription.get("medicalHistory")
     if isinstance(mh, dict):
-        for k in ("chronicIllness","smokingStatus","alcoholDrinking","dietType","labType","historyOfPresentIllness"):
-            if k in mh and isinstance(mh.get(k), str):
-                out["medicalHistory"][k] = mh.get(k) or ""
+        out["medicalHistory"]["chronicIllness"] = _norm_enum(mh.get("chronicIllness"), _ENUM_CHRONIC) or _norm_str(mh.get("chronicIllness"))
+        out["medicalHistory"]["historyOfPresentIllness"] = _norm_str(mh.get("historyOfPresentIllness"))
+        out["medicalHistory"]["labType"] = _norm_str(mh.get("labType"))
+        out["medicalHistory"]["smokingStatus"] = _norm_enum(mh.get("smokingStatus"), _ENUM_SMOKING)
+        out["medicalHistory"]["alcoholDrinking"] = _norm_enum(mh.get("alcoholDrinking"), _ENUM_ALCOHOL) or _norm_str(mh.get("alcoholDrinking"))
+        out["medicalHistory"]["dietType"] = _norm_enum(mh.get("dietType"), _ENUM_DIET) or _norm_str(mh.get("dietType"))
         out["medicalHistory"]["previousMedication"] = clean_list(
             "previousMedication", mh.get("previousMedication"), ("medicine",)
         )
+        for r in out["medicalHistory"]["previousMedication"]:
+            r["medicine"] = _norm_str(r.get("medicine"))
+            r["type"] = _norm_enum(r.get("type"), _ENUM_MED_TYPE) or _norm_str(r.get("type"))
+            r["strength"] = _norm_str(r.get("strength"))
+            r["dose"] = _norm_str(r.get("dose"))
+            r["days"] = int(_as_number(r.get("days")))
+            r["frequency"] = _norm_enum(r.get("frequency"), _ENUM_FREQ, synonyms=_FREQ_SYNONYMS) or _norm_str(r.get("frequency"))
+            r["TOA"] = _norm_str(r.get("TOA"))
+            r["quantity"] = int(_as_number(r.get("quantity")))
+            r["route"] = _norm_enum(r.get("route"), _ENUM_ROUTE, synonyms=_ROUTE_SYNONYMS) or _norm_str(r.get("route"))
+            r["method"] = _norm_enum(r.get("method"), _ENUM_METHOD, synonyms=_METHOD_SYNONYMS) or _norm_str(r.get("method"))
         out["medicalHistory"]["previousMedicalProcedure"] = clean_list(
             "previousMedicalProcedure", mh.get("previousMedicalProcedure"), ("procedure",)
         )
+        for r in out["medicalHistory"]["previousMedicalProcedure"]:
+            r["procedure"] = _norm_str(r.get("procedure"))
+            r["date"] = _norm_str(r.get("date"))
+            r["status"] = _norm_str(r.get("status"))
+            r["outcome"] = _norm_str(r.get("outcome"))
+            r["postProcedureFinding"] = _norm_str(r.get("postProcedureFinding"))
         out["medicalHistory"]["allergyDetails"] = clean_list(
-            "allergyDetails", mh.get("allergyDetails"), ("allergies", "reactions", "severity")
+            "allergyDetails", mh.get("allergyDetails"), ("allergies",)
         )
+        for r in out["medicalHistory"]["allergyDetails"]:
+            r["allergies"] = _norm_str(r.get("allergies"))
+            r["reactions"] = _norm_str(r.get("reactions"))
+            r["severity"] = _norm_enum(r.get("severity"), _ENUM_SEVERITY)
         out["medicalHistory"]["familyHistory"] = clean_list(
             "familyHistory", mh.get("familyHistory"), ("condition",)
         )
+        for r in out["medicalHistory"]["familyHistory"]:
+            r["memberName"] = _norm_str(r.get("memberName"))
+            r["relationship"] = _norm_str(r.get("relationship"))
+            r["condition"] = _norm_str(r.get("condition"))
+            r["status"] = _norm_str(r.get("status"))
+            r["severity"] = _norm_str(r.get("severity"))
 
     out["diagnosis"] = clean_list("diagnosis", prescription.get("diagnosis"), ("notes",))
+    for r in out["diagnosis"]:
+        r["notes"] = _norm_str(r.get("notes"))
+        r["certainty"] = _norm_enum(r.get("certainty"), _ENUM_CERTAINTY)
 
     out["medicines"] = clean_list(
         "medicines",
         prescription.get("medicines"),
         ("medicine",),
     )
+    for r in out["medicines"]:
+        r["medicine"] = _norm_str(r.get("medicine"))
+        r["type"] = _norm_enum(r.get("type"), _ENUM_MED_TYPE) or _norm_str(r.get("type"))
+        r["dosage"] = _norm_str(r.get("dosage"))
+        r["frequency"] = _norm_enum(r.get("frequency"), _ENUM_FREQ, synonyms=_FREQ_SYNONYMS) or _norm_str(r.get("frequency"))
+        r["duration"] = _norm_str(r.get("duration"))
+        r["sos"] = _norm_enum(r.get("sos"), _ENUM_SOS, synonyms=_SOS_SYNONYMS) or _norm_str(r.get("sos"))
+        r["quantity"] = int(_as_number(r.get("quantity")))
+        r["route"] = _norm_enum(r.get("route"), _ENUM_ROUTE, synonyms=_ROUTE_SYNONYMS) or _norm_str(r.get("route"))
+        r["method"] = _norm_enum(r.get("method"), _ENUM_METHOD, synonyms=_METHOD_SYNONYMS) or _norm_str(r.get("method"))
 
     out["testsRequired"] = clean_list("testsRequired", prescription.get("testsRequired"), ("test",))
+    for r in out["testsRequired"]:
+        r["test"] = _norm_str(r.get("test"))
+        r["name"] = _norm_str(r.get("name"))
+        r["byWhen"] = _norm_str(r.get("byWhen"))
+        r["instructions"] = _norm_str(r.get("instructions"))
+        r["status"] = _norm_enum(r.get("status"), _ENUM_STATUS) or _norm_str(r.get("status"))
 
     out["imagingRequired"] = clean_list("imagingRequired", prescription.get("imagingRequired"), ("name",))
+    for r in out["imagingRequired"]:
+        r["name"] = _norm_str(r.get("name"))
+        r["byWhen"] = _norm_str(r.get("byWhen"))
+        r["instructions"] = _norm_str(r.get("instructions"))
+        r["status"] = _norm_enum(r.get("status"), _ENUM_STATUS) or _norm_str(r.get("status"))
 
     out["vaccinesRequired"] = clean_list("vaccinesRequired", prescription.get("vaccinesRequired"), ("name",))
+    for r in out["vaccinesRequired"]:
+        r["name"] = _norm_str(r.get("name"))
+        r["byWhen"] = _norm_str(r.get("byWhen"))
+        r["instructions"] = _norm_str(r.get("instructions"))
+        r["status"] = _norm_enum(r.get("status"), _ENUM_STATUS) or _norm_str(r.get("status"))
 
     care = prescription.get("carePlan")
     if isinstance(care, dict):
-        for k in ("advice", "nextVisit", "nextVisitUnit", "referTo"):
-            if k in care and isinstance(care.get(k), str):
-                out["carePlan"][k] = care.get(k) or ""
+        out["carePlan"]["advice"] = _norm_str(care.get("advice"))
+        out["carePlan"]["referTo"] = _norm_str(care.get("referTo"))
+        out["carePlan"]["nextVisit"] = int(_as_number(care.get("nextVisit")))
+        out["carePlan"]["nextVisitUnit"] = _norm_enum(care.get("nextVisitUnit"), _ENUM_NEXT_UNIT) or _norm_str(care.get("nextVisitUnit"))
 
     pa = prescription.get("physicalActivity")
     if isinstance(pa, list):
         pa_clean = [r for r in pa if isinstance(r, dict) and any(_is_non_empty(v) for v in r.values())]
-        out["physicalActivity"] = pa_clean
+        out_rows: list[dict[str, Any]] = []
+        for r in pa_clean:
+            ex = r.get("exerciseType")
+            ex_list = ex if isinstance(ex, list) else []
+            ex_norm = [x for x in (_norm_enum(x, _ENUM_EXERCISE) for x in ex_list) if x]
+            out_rows.append(
+                {
+                    "stepsCount": int(_as_number(r.get("stepsCount"))),
+                    "sleepDuration": int(_as_number(r.get("sleepDuration"))),
+                    "caloriesBurned": int(_as_number(r.get("caloriesBurned"))),
+                    "exerciseType": ex_norm,
+                }
+            )
+        out["physicalActivity"] = out_rows
 
     wh = prescription.get("womensHealth")
     if isinstance(wh, dict):
-        for k in ("lmp", "menarche", "menopause", "pregnancyStatus", "numberOfLivingChildren"):
-            if k in wh:
-                out["womensHealth"][k] = wh.get(k)
+        out["womensHealth"]["lmp"] = _norm_str(wh.get("lmp"))
+        out["womensHealth"]["menarche"] = int(_as_number(wh.get("menarche")))
+        out["womensHealth"]["menopause"] = _norm_enum(wh.get("menopause"), _ENUM_MENOPAUSE) or _norm_str(wh.get("menopause"))
+        out["womensHealth"]["pregnancyStatus"] = _norm_enum(wh.get("pregnancyStatus"), _ENUM_PREG) or _norm_str(wh.get("pregnancyStatus"))
+        out["womensHealth"]["numberOfLivingChildren"] = int(_as_number(wh.get("numberOfLivingChildren")))
 
     out["medicalProcedure"] = clean_list("medicalProcedure", prescription.get("medicalProcedure"), ("procedureName",))
+    for r in out["medicalProcedure"]:
+        r["procedureName"] = _norm_str(r.get("procedureName"))
+        r["advisedDate"] = _norm_str(r.get("advisedDate"))
 
     imm = prescription.get("immunizations")
     if isinstance(imm, list):
         imm_clean = [r for r in imm if isinstance(r, dict) and any(_is_non_empty(v) for v in r.values())]
-        out["immunizations"] = imm_clean
+        out_rows = []
+        for r in imm_clean:
+            out_rows.append(
+                {
+                    "vaccineName": _norm_enum(r.get("vaccineName"), _ENUM_VACCINE_NAME) or _norm_str(r.get("vaccineName")),
+                    "manufacturer": _norm_enum(r.get("manufacturer"), _ENUM_MANUFACTURER) or _norm_str(r.get("manufacturer")),
+                    "lotNumber": _norm_str(r.get("lotNumber")),
+                    "notes": _norm_str(r.get("notes")),
+                    "dateOfDose": _norm_str(r.get("dateOfDose")),
+                    "nextDueDoseDate": _norm_str(r.get("nextDueDoseDate")),
+                    "doseNumber": int(_as_number(r.get("doseNumber"))),
+                    "lastImmunizationPerformedBy": _norm_str(r.get("lastImmunizationPerformedBy")),
+                }
+            )
+        out["immunizations"] = out_rows
 
     return tpl
 

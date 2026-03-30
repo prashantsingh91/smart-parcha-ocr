@@ -348,7 +348,19 @@ export default function ExtractedFieldsPanel({ structuredState }) {
               </Section>
 
               <Section title="Care plan">
-                <KV obj={p.carePlan} keys={['advice', 'nextVisit', 'nextVisitUnit', 'referTo']} />
+                <KV obj={p.carePlan} keys={['advice', 'referTo', 'nextVisit', 'nextVisitUnit']} />
+              </Section>
+
+              <Section title="Physical activity">
+                <Table
+                  rows={p.physicalActivity}
+                  columns={[
+                    { key: 'stepsCount', label: 'Steps' },
+                    { key: 'sleepDuration', label: 'Sleep' },
+                    { key: 'caloriesBurned', label: 'Calories' },
+                    { key: 'exerciseType', label: 'Exercise type' },
+                  ]}
+                />
               </Section>
 
               <Section title="Women's health">
@@ -370,6 +382,7 @@ export default function ExtractedFieldsPanel({ structuredState }) {
                     { key: 'doseNumber', label: 'Dose #' },
                     { key: 'nextDueDoseDate', label: 'Next due' },
                     { key: 'notes', label: 'Notes' },
+                    { key: 'lastImmunizationPerformedBy', label: 'Performed by' },
                   ]}
                 />
               </Section>
