@@ -45,7 +45,9 @@ visitpad (structured) formatting:
   - numbers -> null
   - arrays -> []
   - objects -> include keys with empty values
-- Mandatory-row rule: if a row is non-empty but missing any mandatory fields, do NOT output that row at all.
+- Row rule: create a row whenever you can identify the primary item (e.g. a medicine name, a test name, an imaging/vaccine name, a diagnosis note, a complaint text).
+  - If other fields are not present on the page, keep them as empty defaults ("", null).
+  - Do NOT drop a row just because some secondary fields are missing.
 - Do not invent IDs. Use plain text strings for medicine/test refs if ID is unknown.
 """
 
@@ -152,9 +154,13 @@ def _pil_to_pdf_bytes(img: Image.Image) -> bytes:
 
 
 def preprocess_pdf(pdf_bytes: bytes) -> bytes:
-    """Render PDF -> grayscale+CLAHE -> re-encode as single-page PDF bytes."""
+    """Render PDF -> grayscale(+auto-invert)+CLAHE -> re-encode as single-page PDF bytes."""
     img = _pdf_bytes_to_pil_rgb(pdf_bytes)
     arr = cv2.cvtColor(__pillow_to_cv(img), cv2.COLOR_RGB2GRAY)
+    # Many inputs come from a dark canvas with light ink; invert if background is predominantly dark.
+    # Heuristic: if mean intensity is low, invert to get dark text on light background.
+    if float(np.mean(arr)) < 127.0:
+        arr = 255 - arr
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     enhanced = clahe.apply(arr)
     enhanced_pil = Image.fromarray(enhanced).convert("RGB")
@@ -209,7 +215,7 @@ def extract_prescription_phase1(base64_pdf: str) -> dict[str, Any]:
     prompt = """You are an OCR system for doctor's handwritten consultation notes.
 Look at the image and extract two outputs:
 1) "AI": the legacy flat consultation fields (strings, comma-separated lists).
-2) "visitpad": a structured object (Option A: omit empty sections).
+2) "visitpad": a structured object (always include full structure with empty defaults).
 
 Return ONLY valid JSON, no markdown, no code blocks, no explanation.
 
@@ -226,7 +232,7 @@ visitpad schema reference:
 Output JSON shape:
 {
   "AI": <object matching the AI shape>,
-  "visitpad": <object matching visitpad schema, or omit if nothing found>
+  "visitpad": <object matching visitpad schema>
 }
 """
 
@@ -275,6 +281,9 @@ def _normalize_ai(parsed: dict[str, Any]) -> dict[str, Any]:
             out[k] = v.strip()
         else:
             out[k] = str(v).strip() if v else ""
+    # Preserve any diagnostic fields if present (shown in UI)
+    if isinstance(parsed.get("parse_error"), str) and parsed.get("parse_error"):
+        out["parse_error"] = parsed.get("parse_error")
     return out
 
 
@@ -335,7 +344,7 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
     out["chiefComplaints"] = clean_list(
         "chiefComplaints",
         prescription.get("chiefComplaints"),
-        ("complaint", "severity", "duration", "durationUnit"),
+        ("complaint",),
     )
 
     mh = prescription.get("medicalHistory")
@@ -356,23 +365,19 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
             "familyHistory", mh.get("familyHistory"), ("condition",)
         )
 
-    out["diagnosis"] = clean_list("diagnosis", prescription.get("diagnosis"), ("notes", "certainty"))
+    out["diagnosis"] = clean_list("diagnosis", prescription.get("diagnosis"), ("notes",))
 
     out["medicines"] = clean_list(
         "medicines",
         prescription.get("medicines"),
-        ("medicine", "type", "dosage", "frequency", "duration", "quantity", "route", "method"),
+        ("medicine",),
     )
 
     out["testsRequired"] = clean_list("testsRequired", prescription.get("testsRequired"), ("test",))
 
-    out["imagingRequired"] = clean_list(
-        "imagingRequired", prescription.get("imagingRequired"), ("name", "status")
-    )
+    out["imagingRequired"] = clean_list("imagingRequired", prescription.get("imagingRequired"), ("name",))
 
-    out["vaccinesRequired"] = clean_list(
-        "vaccinesRequired", prescription.get("vaccinesRequired"), ("name", "status")
-    )
+    out["vaccinesRequired"] = clean_list("vaccinesRequired", prescription.get("vaccinesRequired"), ("name",))
 
     care = prescription.get("carePlan")
     if isinstance(care, dict):
@@ -391,9 +396,7 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
             if k in wh:
                 out["womensHealth"][k] = wh.get(k)
 
-    out["medicalProcedure"] = clean_list(
-        "medicalProcedure", prescription.get("medicalProcedure"), ("procedureName", "advisedDate")
-    )
+    out["medicalProcedure"] = clean_list("medicalProcedure", prescription.get("medicalProcedure"), ("procedureName",))
 
     imm = prescription.get("immunizations")
     if isinstance(imm, list):

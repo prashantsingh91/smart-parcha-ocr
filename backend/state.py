@@ -172,8 +172,11 @@ def set_state_phase1(session_id: str, extraction: dict[str, Any]) -> dict[str, A
     for k in CONSULTATION_FIELDS:
         v = (ai or {}).get(k)
         state["AI"][k] = (v.strip() if isinstance(v, str) else str(v or "")) if v else ""
+    # Preserve parse_error if model returned invalid JSON at some point
+    if isinstance((ai or {}).get("parse_error"), str) and (ai or {}).get("parse_error"):
+        state["AI"]["parse_error"] = (ai or {}).get("parse_error")
     visitpad = extraction.get("visitpad") if isinstance(extraction.get("visitpad"), dict) else None
-    if visitpad:
+    if isinstance(visitpad, dict):
         state["visitpad"] = visitpad
     _states[session_id] = state
     return state.copy()
@@ -196,9 +199,11 @@ def merge_extraction(session_id: str, extraction: dict[str, Any]) -> dict[str, A
             current_ai[k] = val
             new_additions.append({"field": k, "value": val})
     current["AI"] = current_ai
+    if isinstance((ai or {}).get("parse_error"), str) and (ai or {}).get("parse_error"):
+        current_ai["parse_error"] = (ai or {}).get("parse_error")
 
     visitpad = extraction.get("visitpad") if isinstance(extraction.get("visitpad"), dict) else None
-    if visitpad:
+    if isinstance(visitpad, dict):
         current["visitpad"] = visitpad
     current["new_additions"] = new_additions
     _states[session_id] = current
