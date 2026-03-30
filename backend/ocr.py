@@ -12,6 +12,7 @@ import google.generativeai as genai
 from PIL import Image
 
 from config import get_settings
+from field_definitions import build_prompt_constraints, get_medicine_names, get_test_names
 from state import CONSULTATION_FIELDS
 
 logger = logging.getLogger(__name__)
@@ -49,7 +50,9 @@ visitpad (structured) formatting:
   - If other fields are not present on the page, keep them as empty defaults ("", 0).
   - Do NOT drop a row just because some secondary fields are missing.
 - Do not invent IDs. Use plain text strings for medicine/test refs if ID is unknown.
-- Enum fields: if you can infer an enum value, use one of the allowed enum strings listed in this prompt/schema; otherwise use "" (empty string).
+- Enum fields: if you can infer an enum value, use one of the exact allowed strings from the ALLOWED VALUES section below; otherwise use "" (empty string).
+- Medicine names: match the closest entry from the medicine reference list in the ALLOWED VALUES section. Use the exact spelling from the list.
+- Test names: match the closest entry from the test reference list in the ALLOWED VALUES section. Use the exact spelling from the list.
 """
 
 _VISITPAD_SCHEMA = """
@@ -214,6 +217,8 @@ def extract_prescription_phase1(base64_pdf: str) -> dict[str, Any]:
     pdf_bytes = base64.b64decode(base64_pdf)
     processed_pdf = preprocess_pdf(pdf_bytes)
 
+    constraints = build_prompt_constraints()
+
     prompt = """You are an OCR system for doctor's handwritten consultation notes.
 Look at the image and extract two outputs:
 1) "AI": the legacy flat consultation fields (strings, comma-separated lists).
@@ -230,6 +235,8 @@ Rules:
 
 visitpad schema reference:
 """ + _VISITPAD_SCHEMA + """
+
+""" + constraints + """
 
 Output JSON shape:
 {
@@ -347,6 +354,28 @@ def _norm_enum(
         if a.casefold() == key:
             return a
     return ""
+
+
+def _match_csv_name(v: Any, reference: list[str]) -> str:
+    """Try to match a value against a CSV reference list (case-insensitive).
+
+    Returns the exact reference-list entry on match, or the original string
+    if no match is found (so we never discard what the AI extracted).
+    """
+    s = _norm_str(v)
+    if not s or not reference:
+        return s
+    key = s.casefold()
+    for ref in reference:
+        if ref.casefold() == key:
+            return ref
+    # Try substring containment: if the extracted name is contained within
+    # a reference entry (or vice-versa), pick the reference entry.
+    for ref in reference:
+        ref_lower = ref.casefold()
+        if key in ref_lower or ref_lower in key:
+            return ref
+    return s  # keep original if no match
 
 
 _ENUM_SEVERITY = ["mild", "moderate", "severe"]
@@ -517,7 +546,7 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
             "previousMedication", mh.get("previousMedication"), ("medicine",)
         )
         for r in out["medicalHistory"]["previousMedication"]:
-            r["medicine"] = _norm_str(r.get("medicine"))
+            r["medicine"] = _match_csv_name(r.get("medicine"), get_medicine_names())
             r["type"] = _norm_enum(r.get("type"), _ENUM_MED_TYPE) or _norm_str(r.get("type"))
             r["strength"] = _norm_str(r.get("strength"))
             r["dose"] = _norm_str(r.get("dose"))
@@ -564,7 +593,7 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
         ("medicine",),
     )
     for r in out["medicines"]:
-        r["medicine"] = _norm_str(r.get("medicine"))
+        r["medicine"] = _match_csv_name(r.get("medicine"), get_medicine_names())
         r["type"] = _norm_enum(r.get("type"), _ENUM_MED_TYPE) or _norm_str(r.get("type"))
         r["dosage"] = _norm_str(r.get("dosage"))
         r["frequency"] = _norm_enum(r.get("frequency"), _ENUM_FREQ, synonyms=_FREQ_SYNONYMS) or _norm_str(r.get("frequency"))
@@ -576,8 +605,8 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
 
     out["testsRequired"] = clean_list("testsRequired", prescription.get("testsRequired"), ("test",))
     for r in out["testsRequired"]:
-        r["test"] = _norm_str(r.get("test"))
-        r["name"] = _norm_str(r.get("name"))
+        r["test"] = _match_csv_name(r.get("test"), get_test_names())
+        r["name"] = _match_csv_name(r.get("name"), get_test_names())
         r["byWhen"] = _norm_str(r.get("byWhen"))
         r["instructions"] = _norm_str(r.get("instructions"))
         r["status"] = _norm_enum(r.get("status"), _ENUM_STATUS) or _norm_str(r.get("status"))
@@ -686,6 +715,8 @@ def extract_prescription_phase2(base64_pdf: str, previous_state_json: str) -> di
     pdf_bytes = base64.b64decode(base64_pdf)
     processed_pdf = preprocess_pdf(pdf_bytes)
 
+    constraints = build_prompt_constraints()
+
     prompt = f"""You are an OCR system for doctor's handwritten consultation notes.
 Below is the CURRENT extracted state. Only ADD or UPDATE; do not remove/clear existing information.
 Return ONLY valid JSON, no markdown, no code blocks, no explanation.
@@ -703,6 +734,8 @@ Rules:
 
 visitpad schema reference:
 {_VISITPAD_SCHEMA}
+
+{constraints}
 
 Current state (for context; do not clear it):
 {previous_state_json}
