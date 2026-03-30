@@ -83,6 +83,29 @@ visitpad object shape (always include; use empty defaults if not found):
 }
 """
 
+_VISITPAD_ENUMS = """
+Enum guidance (use these exact strings when applicable; else use ""):
+- chiefComplaints.severity: mild | moderate | severe
+- chiefComplaints.durationUnit: hours | days | weeks | months | years
+- medicalHistory.chronicIllness: Type 2 Diabetes Mellitus | Hypertension | Asthma | COPD | Heart Disease | Kidney Disease | Other
+- medicalHistory.smokingStatus: never | former | current | ""
+- medicalHistory.alcoholDrinking: Former | Current | Never
+- medicalHistory.dietType: Vegetarian | Eggetarian | Pescatarian | Vegan | Non - Vegetarian
+- allergyDetails.severity: mild | moderate | severe
+- diagnosis.certainty: confirmed | presumed
+- medicines.type: Tab | Cap | Syrup | Injection | Ointment | Drops
+- medicines.frequency: Once Daily | Twice Daily | Thrice Daily  (normalize OD/BD/TDS when seen)
+- medicines.sos: After Meals | Empty Stomach | At Bedtime | SOS
+- medicines.route: Oral | IV | IM
+- medicines.method: Chew | Suck | Swallow | Swish and Swallow | Swish and swallow
+- testsRequired/imagingRequired/vaccinesRequired.status: pending | completed | cancelled
+- carePlan.nextVisitUnit: Days | Weeks | Months
+- womensHealth.menopause: Not Applicable | Perimenopause | Postmenopause
+- womensHealth.pregnancyStatus: No Pregnancy | Currently Pregnant | Pregnancy with Live Birth's | Pregnancy with Miscarriage | Pregnancy with Abortion | Pregnancy with Stillbirth | Other
+- physicalActivity.exerciseType items: Walking | Jogging | Running | Cycling | Yoga | Gym/Weight Training | Swimming | Stretching Exercise
+- immunizations.vaccineName / immunizations.manufacturer: use the UI enums when possible; else use "Other" or "".
+"""
+
 
 def _visitpad_template() -> dict[str, Any]:
     return {
@@ -235,6 +258,7 @@ Rules:
 
 visitpad schema reference:
 """ + _VISITPAD_SCHEMA + """
+""" + _VISITPAD_ENUMS + """
 
 """ + constraints + """
 
@@ -734,6 +758,7 @@ Rules:
 
 visitpad schema reference:
 {_VISITPAD_SCHEMA}
+{_VISITPAD_ENUMS}
 
 {constraints}
 
