@@ -536,26 +536,26 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
 
     mh = prescription.get("medicalHistory")
     if isinstance(mh, dict):
-        out["medicalHistory"]["chronicIllness"] = _norm_enum(mh.get("chronicIllness"), _ENUM_CHRONIC) or _norm_str(mh.get("chronicIllness"))
+        out["medicalHistory"]["chronicIllness"] = _norm_enum(mh.get("chronicIllness"), _ENUM_CHRONIC)
         out["medicalHistory"]["historyOfPresentIllness"] = _norm_str(mh.get("historyOfPresentIllness"))
         out["medicalHistory"]["labType"] = _norm_str(mh.get("labType"))
         out["medicalHistory"]["smokingStatus"] = _norm_enum(mh.get("smokingStatus"), _ENUM_SMOKING)
-        out["medicalHistory"]["alcoholDrinking"] = _norm_enum(mh.get("alcoholDrinking"), _ENUM_ALCOHOL) or _norm_str(mh.get("alcoholDrinking"))
-        out["medicalHistory"]["dietType"] = _norm_enum(mh.get("dietType"), _ENUM_DIET) or _norm_str(mh.get("dietType"))
+        out["medicalHistory"]["alcoholDrinking"] = _norm_enum(mh.get("alcoholDrinking"), _ENUM_ALCOHOL)
+        out["medicalHistory"]["dietType"] = _norm_enum(mh.get("dietType"), _ENUM_DIET)
         out["medicalHistory"]["previousMedication"] = clean_list(
             "previousMedication", mh.get("previousMedication"), ("medicine",)
         )
         for r in out["medicalHistory"]["previousMedication"]:
             r["medicine"] = _match_csv_name(r.get("medicine"), get_medicine_names())
-            r["type"] = _norm_enum(r.get("type"), _ENUM_MED_TYPE) or _norm_str(r.get("type"))
+            r["type"] = _norm_enum(r.get("type"), _ENUM_MED_TYPE)
             r["strength"] = _norm_str(r.get("strength"))
             r["dose"] = _norm_str(r.get("dose"))
             r["days"] = int(_as_number(r.get("days")))
-            r["frequency"] = _norm_enum(r.get("frequency"), _ENUM_FREQ, synonyms=_FREQ_SYNONYMS) or _norm_str(r.get("frequency"))
-            r["TOA"] = _norm_str(r.get("TOA"))
+            r["frequency"] = _norm_enum(r.get("frequency"), _ENUM_FREQ, synonyms=_FREQ_SYNONYMS)
+            r["TOA"] = _norm_enum(r.get("TOA"), _ENUM_SOS, synonyms=_SOS_SYNONYMS)
             r["quantity"] = int(_as_number(r.get("quantity")))
-            r["route"] = _norm_enum(r.get("route"), _ENUM_ROUTE, synonyms=_ROUTE_SYNONYMS) or _norm_str(r.get("route"))
-            r["method"] = _norm_enum(r.get("method"), _ENUM_METHOD, synonyms=_METHOD_SYNONYMS) or _norm_str(r.get("method"))
+            r["route"] = _norm_enum(r.get("route"), _ENUM_ROUTE, synonyms=_ROUTE_SYNONYMS)
+            r["method"] = _norm_enum(r.get("method"), _ENUM_METHOD, synonyms=_METHOD_SYNONYMS)
         out["medicalHistory"]["previousMedicalProcedure"] = clean_list(
             "previousMedicalProcedure", mh.get("previousMedicalProcedure"), ("procedure",)
         )
@@ -594,14 +594,14 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
     )
     for r in out["medicines"]:
         r["medicine"] = _match_csv_name(r.get("medicine"), get_medicine_names())
-        r["type"] = _norm_enum(r.get("type"), _ENUM_MED_TYPE) or _norm_str(r.get("type"))
+        r["type"] = _norm_enum(r.get("type"), _ENUM_MED_TYPE)
         r["dosage"] = _norm_str(r.get("dosage"))
-        r["frequency"] = _norm_enum(r.get("frequency"), _ENUM_FREQ, synonyms=_FREQ_SYNONYMS) or _norm_str(r.get("frequency"))
+        r["frequency"] = _norm_enum(r.get("frequency"), _ENUM_FREQ, synonyms=_FREQ_SYNONYMS)
         r["duration"] = _norm_str(r.get("duration"))
-        r["sos"] = _norm_enum(r.get("sos"), _ENUM_SOS, synonyms=_SOS_SYNONYMS) or _norm_str(r.get("sos"))
+        r["sos"] = _norm_enum(r.get("sos"), _ENUM_SOS, synonyms=_SOS_SYNONYMS)
         r["quantity"] = int(_as_number(r.get("quantity")))
-        r["route"] = _norm_enum(r.get("route"), _ENUM_ROUTE, synonyms=_ROUTE_SYNONYMS) or _norm_str(r.get("route"))
-        r["method"] = _norm_enum(r.get("method"), _ENUM_METHOD, synonyms=_METHOD_SYNONYMS) or _norm_str(r.get("method"))
+        r["route"] = _norm_enum(r.get("route"), _ENUM_ROUTE, synonyms=_ROUTE_SYNONYMS)
+        r["method"] = _norm_enum(r.get("method"), _ENUM_METHOD, synonyms=_METHOD_SYNONYMS)
 
     out["testsRequired"] = clean_list("testsRequired", prescription.get("testsRequired"), ("test",))
     for r in out["testsRequired"]:
@@ -609,28 +609,28 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
         r["name"] = _match_csv_name(r.get("name"), get_test_names())
         r["byWhen"] = _norm_str(r.get("byWhen"))
         r["instructions"] = _norm_str(r.get("instructions"))
-        r["status"] = _norm_enum(r.get("status"), _ENUM_STATUS) or _norm_str(r.get("status"))
+        r["status"] = _norm_enum(r.get("status"), _ENUM_STATUS)
 
     out["imagingRequired"] = clean_list("imagingRequired", prescription.get("imagingRequired"), ("name",))
     for r in out["imagingRequired"]:
         r["name"] = _norm_str(r.get("name"))
         r["byWhen"] = _norm_str(r.get("byWhen"))
         r["instructions"] = _norm_str(r.get("instructions"))
-        r["status"] = _norm_enum(r.get("status"), _ENUM_STATUS) or _norm_str(r.get("status"))
+        r["status"] = _norm_enum(r.get("status"), _ENUM_STATUS)
 
     out["vaccinesRequired"] = clean_list("vaccinesRequired", prescription.get("vaccinesRequired"), ("name",))
     for r in out["vaccinesRequired"]:
         r["name"] = _norm_str(r.get("name"))
         r["byWhen"] = _norm_str(r.get("byWhen"))
         r["instructions"] = _norm_str(r.get("instructions"))
-        r["status"] = _norm_enum(r.get("status"), _ENUM_STATUS) or _norm_str(r.get("status"))
+        r["status"] = _norm_enum(r.get("status"), _ENUM_STATUS)
 
     care = prescription.get("carePlan")
     if isinstance(care, dict):
         out["carePlan"]["advice"] = _norm_str(care.get("advice"))
         out["carePlan"]["referTo"] = _norm_str(care.get("referTo"))
         out["carePlan"]["nextVisit"] = int(_as_number(care.get("nextVisit")))
-        out["carePlan"]["nextVisitUnit"] = _norm_enum(care.get("nextVisitUnit"), _ENUM_NEXT_UNIT) or _norm_str(care.get("nextVisitUnit"))
+        out["carePlan"]["nextVisitUnit"] = _norm_enum(care.get("nextVisitUnit"), _ENUM_NEXT_UNIT)
 
     pa = prescription.get("physicalActivity")
     if isinstance(pa, list):
@@ -654,8 +654,8 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
     if isinstance(wh, dict):
         out["womensHealth"]["lmp"] = _norm_str(wh.get("lmp"))
         out["womensHealth"]["menarche"] = int(_as_number(wh.get("menarche")))
-        out["womensHealth"]["menopause"] = _norm_enum(wh.get("menopause"), _ENUM_MENOPAUSE) or _norm_str(wh.get("menopause"))
-        out["womensHealth"]["pregnancyStatus"] = _norm_enum(wh.get("pregnancyStatus"), _ENUM_PREG) or _norm_str(wh.get("pregnancyStatus"))
+        out["womensHealth"]["menopause"] = _norm_enum(wh.get("menopause"), _ENUM_MENOPAUSE)
+        out["womensHealth"]["pregnancyStatus"] = _norm_enum(wh.get("pregnancyStatus"), _ENUM_PREG)
         out["womensHealth"]["numberOfLivingChildren"] = int(_as_number(wh.get("numberOfLivingChildren")))
 
     out["medicalProcedure"] = clean_list("medicalProcedure", prescription.get("medicalProcedure"), ("procedureName",))
