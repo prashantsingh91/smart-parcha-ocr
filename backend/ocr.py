@@ -12,6 +12,7 @@ import google.generativeai as genai
 from PIL import Image
 
 from config import get_settings
+from field_definitions import build_enum_constraints_text
 from state import CONSULTATION_FIELDS
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,8 @@ def extract_prescription_phase1(base64_pdf: str) -> dict[str, Any]:
     pdf_bytes = base64.b64decode(base64_pdf)
     processed_pdf = preprocess_pdf(pdf_bytes)
 
+    constraints = build_enum_constraints_text()
+
     prompt = """You are an OCR system for doctor's handwritten consultation notes.
 Look at the image and extract structured information into these exact fields.
 Use empty string "" for any field not present or not readable.
@@ -119,6 +122,8 @@ Field meanings: Chief Complaints, Medical History, Diagnosis, Medications, Tests
 Imaging Required, Vaccines Required, Women's Health, Chronic Illness & Lifestyle,
 Previous Medications, Previous Medical Procedure, Allergy Details, Family History,
 Advice, Next Visit in, Refer to Doctor, Refer to Hospital.
+
+""" + constraints + """
 
 Return nothing but this JSON."""
 
@@ -180,6 +185,8 @@ def extract_prescription_phase2(base64_pdf: str, previous_state_json: str) -> di
     pdf_bytes = base64.b64decode(base64_pdf)
     processed_pdf = preprocess_pdf(pdf_bytes)
 
+    constraints = build_enum_constraints_text()
+
     prompt = f"""You are an OCR system for doctor's handwritten consultation notes.
 Below is the CURRENT extracted state. Only ADD or UPDATE field values from the image; do not remove or clear existing text.
 Extract from the image and return a JSON object with the same keys, all string values. Use "" only for fields that have no new information.
@@ -189,6 +196,8 @@ JSON shape (all values are strings):
 
 Current state:
 {previous_state_json}
+
+{constraints}
 
 Return ONLY valid JSON, no markdown, no explanation."""
 
