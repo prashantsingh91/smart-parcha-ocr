@@ -1,6 +1,6 @@
 import React, { useRef, useEffect, useState, useCallback, forwardRef, useImperativeHandle } from 'react'
 
-const CAPTURE_INTERVAL_MS = 5000
+const CAPTURE_INTERVAL_MS = 1500
 
 const Canvas = forwardRef(function Canvas({ sessionId, ocrEnabled, clearTick, onStatus, onError, onFrame }, ref) {
   const canvasRef = useRef(null)
@@ -73,33 +73,38 @@ const Canvas = forwardRef(function Canvas({ sessionId, ocrEnabled, clearTick, on
     ctx.stroke()
   }
 
-  const onMouseUp = () => setDrawing(false)
+  const captureNow = useCallback(() => {
+    const canvas = canvasRef.current
+    if (!canvas || !hasDrawn || !ocrEnabled || inFlightRef.current) return
+    const dataUrl = canvas.toDataURL('image/png')
+    const base64 = dataUrl.split(',')[1]
+    if (!base64) return
+    inFlightRef.current = true
+    onStatus?.('Processing')
+    Promise.resolve()
+      .then(() => onFrame?.(base64))
+      .catch(() => {
+        onStatus?.('Error')
+        onError?.('Backend unreachable — is the server running on port 8010?')
+      })
+      .finally(() => {
+        inFlightRef.current = false
+      })
+  }, [hasDrawn, ocrEnabled, onStatus, onError, onFrame])
+
+  const onMouseUp = () => {
+    setDrawing(false)
+    captureNow()
+  }
   const onMouseLeave = () => setDrawing(false)
 
   useEffect(() => {
     if (!sessionId) return
-    intervalRef.current = setInterval(() => {
-      const canvas = canvasRef.current
-      if (!canvas || !hasDrawn || !ocrEnabled || inFlightRef.current) return
-      const dataUrl = canvas.toDataURL('image/png')
-      const base64 = dataUrl.split(',')[1]
-      if (!base64) return
-      inFlightRef.current = true
-      onStatus?.('Processing')
-      Promise.resolve()
-        .then(() => onFrame?.(base64))
-        .catch(() => {
-          onStatus?.('Error')
-          onError?.('Backend unreachable — is the server running on port 8010?')
-        })
-        .finally(() => {
-          inFlightRef.current = false
-        })
-    }, CAPTURE_INTERVAL_MS)
+    intervalRef.current = setInterval(captureNow, CAPTURE_INTERVAL_MS)
     return () => {
       if (intervalRef.current) clearInterval(intervalRef.current)
     }
-  }, [sessionId, hasDrawn, ocrEnabled, onStatus, onError, onFrame])
+  }, [sessionId, captureNow])
 
   return (
     <div className="canvas-wrap">
@@ -114,7 +119,7 @@ const Canvas = forwardRef(function Canvas({ sessionId, ocrEnabled, clearTick, on
         style={{ cursor: 'crosshair', display: 'block', background: '#2d2d44', borderRadius: 8 }}
       />
       <p style={{ marginTop: 8, fontSize: 14, color: '#888' }}>
-        Draw prescription here. Transcription updates every 5s while OCR is running.
+        Draw prescription here. Transcription updates every ~1–2s while OCR is running.
       </p>
     </div>
   )

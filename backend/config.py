@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     stability_frames: int = 1
     gemini_model: str = "gemini-2.5-flash"
     use_merge_state: bool = False  # True = Phase 2 (merge); False = Phase 1 (replace)
-    live_structured_interval_seconds: int = 120  # periodic structured extraction during live session
+    live_structured_interval_seconds: int = 5  # fallback interval for live sessions
 
     class Config:
         env_file = _env_path()

@@ -239,7 +239,7 @@ async def ws_live(ws: WebSocket):
 
     await ws.accept()
     settings = get_settings()
-    interval_s = int(getattr(settings, "live_structured_interval_seconds", 120))
+    interval_s = int(getattr(settings, "live_structured_interval_seconds", 5))
 
     current_page_id = "1"
     latest_pdf_by_page: dict[str, str] = {}
@@ -303,6 +303,35 @@ async def ws_live(ws: WebSocket):
 
     structured_task = asyncio.create_task(_structured_loop())
 
+    async def _run_ocr_for_live(page_id: str, pdf_b64: str, revision: int) -> None:
+        try:
+            previous = get_state(session_id)
+            ai_prev = previous.get("AI") if isinstance(previous.get("AI"), dict) else {}
+            is_empty = not any((ai_prev.get(f) or "").strip() for f in CONSULTATION_FIELDS)
+            if is_empty:
+                extraction = extract_prescription_phase1(pdf_b64)
+                structured_state = set_state_phase1(session_id, extraction)
+            else:
+                previous_json = json.dumps(previous, ensure_ascii=False)
+                extraction = extract_prescription_phase2(pdf_b64, previous_json)
+                structured_state = set_state_phase2(session_id, extraction)
+            if not should_apply_ocr_result(session_id, revision):
+                return
+            _broadcast_state(session_id, structured_state)
+            await _send(
+                {
+                    "type": "fields_update",
+                    "structured_state": structured_state,
+                    "control": get_control(session_id),
+                    "page_id": page_id,
+                }
+            )
+        except Exception as e:
+            logger.exception("Structured extraction failed")
+            await _send({"type": "error", "scope": "structured", "detail": str(e)})
+        finally:
+            finish_ocr_job(session_id, revision)
+
     await _send(
         {
             "type": "init",
@@ -363,12 +392,20 @@ async def ws_live(ws: WebSocket):
                 continue
 
             latest_pdf_by_page[page_id] = base64_pdf
+            meta_session_id = f"{session_id}:{page_id}"
+            triggered = False
+            if should_trigger_ocr(meta_session_id, base64_pdf):
+                allowed, _reason, revision = begin_ocr_job(session_id)
+                if allowed:
+                    triggered = True
+                    asyncio.create_task(_run_ocr_for_live(page_id, base64_pdf, revision))
             await _send(
                 {
                     "type": "frame_ack",
                     "page_id": page_id,
                     "seq_ack": seq,
                     "control": get_control(session_id),
+                    "triggered": triggered,
                 }
             )
     except WebSocketDisconnect:
