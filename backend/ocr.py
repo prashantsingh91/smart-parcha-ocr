@@ -39,17 +39,21 @@ Medication dosage guidance (for AI.medications and AI.previous_medications):
 
 _VISITPAD_RULES = """
 visitpad (structured) formatting:
-- Return an object under key "visitpad". Omit any section keys you cannot populate (Option A).
-- For array sections: include the key only if there is at least one valid row.
+- Always return a "visitpad" object with the full structure shown in the schema.
+- If something is not found, keep the field present but empty:
+  - strings -> ""
+  - numbers -> null
+  - arrays -> []
+  - objects -> include keys with empty values
 - Mandatory-row rule: if a row is non-empty but missing any mandatory fields, do NOT output that row at all.
 - Do not invent IDs. Use plain text strings for medicine/test refs if ID is unknown.
 """
 
 _VISITPAD_SCHEMA = """
-visitpad object shape (include only sections you can fill):
+visitpad object shape (always include; use empty defaults if not found):
 {
   "prescription": {
-    "vitals": { "bloodPressure": {"systolic": 0, "diastolic": 0}, "pulseRate": 0, "temperature": 0, "oxygenSaturation": 0, "respiratoryRate": 0, "height": 0, "weight": 0, "bmi": "<text>", "rbs": "<text>" },
+    "vitals": { "bloodPressure": {"systolic": null, "diastolic": null}, "pulseRate": null, "temperature": null, "oxygenSaturation": null, "respiratoryRate": null, "height": null, "weight": null, "bmi": "", "rbs": "" },
     "chiefComplaints": [{"complaint":"<text>","severity":"<text>","duration":"<text>","durationUnit":"<text>","notes":"<text>"}],
     "medicalHistory": {
       "chronicIllness":"<text>","smokingStatus":"<text>","alcoholDrinking":"<text>","dietType":"<text>","labType":"<text>","historyOfPresentIllness":"<text>",
@@ -71,6 +75,53 @@ visitpad object shape (include only sections you can fill):
   }
 }
 """
+
+
+def _visitpad_template() -> dict[str, Any]:
+    return {
+        "prescription": {
+            "vitals": {
+                "bloodPressure": {"systolic": None, "diastolic": None},
+                "pulseRate": None,
+                "temperature": None,
+                "oxygenSaturation": None,
+                "respiratoryRate": None,
+                "height": None,
+                "weight": None,
+                "bmi": "",
+                "rbs": "",
+            },
+            "chiefComplaints": [],
+            "medicalHistory": {
+                "chronicIllness": "",
+                "smokingStatus": "",
+                "alcoholDrinking": "",
+                "dietType": "",
+                "labType": "",
+                "historyOfPresentIllness": "",
+                "previousMedication": [],
+                "previousMedicalProcedure": [],
+                "allergyDetails": [],
+                "familyHistory": [],
+            },
+            "diagnosis": [],
+            "medicines": [],
+            "testsRequired": [],
+            "imagingRequired": [],
+            "vaccinesRequired": [],
+            "carePlan": {"advice": "", "nextVisit": "", "nextVisitUnit": "", "referTo": ""},
+            "physicalActivity": [],
+            "womensHealth": {
+                "lmp": "",
+                "menarche": None,
+                "menopause": "",
+                "pregnancyStatus": "",
+                "numberOfLivingChildren": None,
+            },
+            "medicalProcedure": [],
+            "immunizations": [],
+        }
+    }
 
 
 def _pdf_bytes_to_pil_rgb(pdf_bytes: bytes) -> Image.Image:
@@ -241,16 +292,17 @@ def _is_non_empty(v: Any) -> bool:
     return True
 
 
-def _clean_visitpad(visitpad: dict[str, Any]) -> dict[str, Any]:
+def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
     """
-    Option A enforcement: omit empty sections; drop rows missing mandatory fields.
-    This is a best-effort validator to keep API output consistent even if model deviates.
+    Always return full visitpad structure (empty defaults when not found),
+    while dropping invalid rows (non-empty rows missing mandatory fields).
     """
+    tpl = _visitpad_template()
     if not isinstance(visitpad, dict):
-        return {}
+        return tpl
     prescription = visitpad.get("prescription")
     if not isinstance(prescription, dict):
-        return {}
+        return tpl
 
     def clean_list(name: str, rows: Any, required: tuple[str, ...]) -> list[dict[str, Any]]:
         if not isinstance(rows, list):
@@ -266,87 +318,89 @@ def _clean_visitpad(visitpad: dict[str, Any]) -> dict[str, Any]:
             out_rows.append(r)
         return out_rows
 
-    cleaned: dict[str, Any] = {}
-    # Optional vitals: keep only if any non-empty inside
-    vitals = prescription.get("vitals")
-    if isinstance(vitals, dict) and _is_non_empty(vitals):
-        cleaned["vitals"] = vitals
+    out = tpl["prescription"]
 
-    chief = clean_list("chiefComplaints", prescription.get("chiefComplaints"), ("complaint", "severity", "duration", "durationUnit"))
-    if chief:
-        cleaned["chiefComplaints"] = chief
+    vitals = prescription.get("vitals")
+    if isinstance(vitals, dict):
+        bp = vitals.get("bloodPressure")
+        if isinstance(bp, dict):
+            if "systolic" in bp:
+                out["vitals"]["bloodPressure"]["systolic"] = bp.get("systolic")
+            if "diastolic" in bp:
+                out["vitals"]["bloodPressure"]["diastolic"] = bp.get("diastolic")
+        for k in ("pulseRate","temperature","oxygenSaturation","respiratoryRate","height","weight","bmi","rbs"):
+            if k in vitals:
+                out["vitals"][k] = vitals.get(k)
+
+    out["chiefComplaints"] = clean_list(
+        "chiefComplaints",
+        prescription.get("chiefComplaints"),
+        ("complaint", "severity", "duration", "durationUnit"),
+    )
 
     mh = prescription.get("medicalHistory")
-    if isinstance(mh, dict) and _is_non_empty(mh):
-        mh_clean: dict[str, Any] = {}
-        # strings
+    if isinstance(mh, dict):
         for k in ("chronicIllness","smokingStatus","alcoholDrinking","dietType","labType","historyOfPresentIllness"):
-            if _is_non_empty(mh.get(k)):
-                mh_clean[k] = mh.get(k)
-        prev_med = clean_list("previousMedication", mh.get("previousMedication"), ("medicine",))
-        if prev_med:
-            mh_clean["previousMedication"] = prev_med
-        prev_proc = clean_list("previousMedicalProcedure", mh.get("previousMedicalProcedure"), ("procedure",))
-        if prev_proc:
-            mh_clean["previousMedicalProcedure"] = prev_proc
-        allergies = clean_list("allergyDetails", mh.get("allergyDetails"), ("allergies","reactions","severity"))
-        if allergies:
-            mh_clean["allergyDetails"] = allergies
-        fam = clean_list("familyHistory", mh.get("familyHistory"), ("condition",))
-        if fam:
-            mh_clean["familyHistory"] = fam
-        if mh_clean:
-            cleaned["medicalHistory"] = mh_clean
+            if k in mh and isinstance(mh.get(k), str):
+                out["medicalHistory"][k] = mh.get(k) or ""
+        out["medicalHistory"]["previousMedication"] = clean_list(
+            "previousMedication", mh.get("previousMedication"), ("medicine",)
+        )
+        out["medicalHistory"]["previousMedicalProcedure"] = clean_list(
+            "previousMedicalProcedure", mh.get("previousMedicalProcedure"), ("procedure",)
+        )
+        out["medicalHistory"]["allergyDetails"] = clean_list(
+            "allergyDetails", mh.get("allergyDetails"), ("allergies", "reactions", "severity")
+        )
+        out["medicalHistory"]["familyHistory"] = clean_list(
+            "familyHistory", mh.get("familyHistory"), ("condition",)
+        )
 
-    diagnosis = clean_list("diagnosis", prescription.get("diagnosis"), ("notes","certainty"))
-    if diagnosis:
-        cleaned["diagnosis"] = diagnosis
+    out["diagnosis"] = clean_list("diagnosis", prescription.get("diagnosis"), ("notes", "certainty"))
 
-    meds = clean_list("medicines", prescription.get("medicines"), ("medicine","type","dosage","frequency","duration","quantity","route","method"))
-    if meds:
-        cleaned["medicines"] = meds
+    out["medicines"] = clean_list(
+        "medicines",
+        prescription.get("medicines"),
+        ("medicine", "type", "dosage", "frequency", "duration", "quantity", "route", "method"),
+    )
 
-    tests = clean_list("testsRequired", prescription.get("testsRequired"), ("test",))
-    if tests:
-        cleaned["testsRequired"] = tests
+    out["testsRequired"] = clean_list("testsRequired", prescription.get("testsRequired"), ("test",))
 
-    imaging = clean_list("imagingRequired", prescription.get("imagingRequired"), ("name","status"))
-    if imaging:
-        cleaned["imagingRequired"] = imaging
+    out["imagingRequired"] = clean_list(
+        "imagingRequired", prescription.get("imagingRequired"), ("name", "status")
+    )
 
-    vaccines = clean_list("vaccinesRequired", prescription.get("vaccinesRequired"), ("name","status"))
-    if vaccines:
-        cleaned["vaccinesRequired"] = vaccines
+    out["vaccinesRequired"] = clean_list(
+        "vaccinesRequired", prescription.get("vaccinesRequired"), ("name", "status")
+    )
 
     care = prescription.get("carePlan")
-    if isinstance(care, dict) and _is_non_empty(care):
-        care_clean = {k: care.get(k) for k in ("advice","nextVisit","nextVisitUnit","referTo") if _is_non_empty(care.get(k))}
-        if care_clean:
-            cleaned["carePlan"] = care_clean
+    if isinstance(care, dict):
+        for k in ("advice", "nextVisit", "nextVisitUnit", "referTo"):
+            if k in care and isinstance(care.get(k), str):
+                out["carePlan"][k] = care.get(k) or ""
 
     pa = prescription.get("physicalActivity")
     if isinstance(pa, list):
         pa_clean = [r for r in pa if isinstance(r, dict) and any(_is_non_empty(v) for v in r.values())]
-        if pa_clean:
-            cleaned["physicalActivity"] = pa_clean
+        out["physicalActivity"] = pa_clean
 
     wh = prescription.get("womensHealth")
-    if isinstance(wh, dict) and _is_non_empty(wh):
-        cleaned["womensHealth"] = wh
+    if isinstance(wh, dict):
+        for k in ("lmp", "menarche", "menopause", "pregnancyStatus", "numberOfLivingChildren"):
+            if k in wh:
+                out["womensHealth"][k] = wh.get(k)
 
-    mp = clean_list("medicalProcedure", prescription.get("medicalProcedure"), ("procedureName","advisedDate"))
-    if mp:
-        cleaned["medicalProcedure"] = mp
+    out["medicalProcedure"] = clean_list(
+        "medicalProcedure", prescription.get("medicalProcedure"), ("procedureName", "advisedDate")
+    )
 
     imm = prescription.get("immunizations")
     if isinstance(imm, list):
         imm_clean = [r for r in imm if isinstance(r, dict) and any(_is_non_empty(v) for v in r.values())]
-        if imm_clean:
-            cleaned["immunizations"] = imm_clean
+        out["immunizations"] = imm_clean
 
-    if not cleaned:
-        return {}
-    return {"prescription": cleaned}
+    return tpl
 
 
 def _normalize_extraction(parsed: Any) -> dict[str, Any]:
@@ -364,11 +418,9 @@ def _normalize_extraction(parsed: Any) -> dict[str, Any]:
     ai = _normalize_ai(ai_raw)
 
     visitpad_raw = parsed.get("visitpad")
-    visitpad = _clean_visitpad(visitpad_raw) if isinstance(visitpad_raw, dict) else {}
+    visitpad = _clean_visitpad_into_template(visitpad_raw)
 
-    out: dict[str, Any] = {"AI": ai}
-    if visitpad:
-        out["visitpad"] = visitpad
+    out: dict[str, Any] = {"AI": ai, "visitpad": visitpad}
     return out
 
 

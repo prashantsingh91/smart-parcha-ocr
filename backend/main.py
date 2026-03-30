@@ -124,7 +124,7 @@ async def ingest_frame(body: IngestFrameRequest, force: int = 0):
     try:
         base64_pdf = normalize_frame_to_base64_pdf(body.frame)
     except Exception as e:
-        return {"success": False, "message": f"invalid_frame: {e}", "data": {"AI": {},}}
+        return {"success": False, "message": f"invalid_frame: {e}", "data": get_state(session_id), "control": get_control(session_id)}
 
     allowed, reason, revision = begin_ocr_job(session_id)
     if not allowed:

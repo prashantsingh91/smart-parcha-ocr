@@ -3,6 +3,7 @@ PrescriptionState: in-memory state per session.
 Phase 1: simple store of last extraction.
 Phase 2: merge engine and new_additions.
 """
+import json
 from typing import Any
 
 # Consultation form fields (session + end-of-session extraction)
@@ -29,7 +30,50 @@ CONSULTATION_FIELDS = [
 # Default structure for extraction: AI (legacy flat fields) + visitpad (structured) + new_additions
 DEFAULT_STATE = {
     "AI": {f: "" for f in CONSULTATION_FIELDS},
-    "visitpad": {},
+    "visitpad": {
+        "prescription": {
+            "vitals": {
+                "bloodPressure": {"systolic": None, "diastolic": None},
+                "pulseRate": None,
+                "temperature": None,
+                "oxygenSaturation": None,
+                "respiratoryRate": None,
+                "height": None,
+                "weight": None,
+                "bmi": "",
+                "rbs": "",
+            },
+            "chiefComplaints": [],
+            "medicalHistory": {
+                "chronicIllness": "",
+                "smokingStatus": "",
+                "alcoholDrinking": "",
+                "dietType": "",
+                "labType": "",
+                "historyOfPresentIllness": "",
+                "previousMedication": [],
+                "previousMedicalProcedure": [],
+                "allergyDetails": [],
+                "familyHistory": [],
+            },
+            "diagnosis": [],
+            "medicines": [],
+            "testsRequired": [],
+            "imagingRequired": [],
+            "vaccinesRequired": [],
+            "carePlan": {"advice": "", "nextVisit": "", "nextVisitUnit": "", "referTo": ""},
+            "physicalActivity": [],
+            "womensHealth": {
+                "lmp": "",
+                "menarche": None,
+                "menopause": "",
+                "pregnancyStatus": "",
+                "numberOfLivingChildren": None,
+            },
+            "medicalProcedure": [],
+            "immunizations": [],
+        }
+    },
     "new_additions": [],
 }
 
@@ -47,7 +91,7 @@ _controls: dict[str, dict[str, Any]] = {}
 def _fresh_structured_state() -> dict[str, Any]:
     return {
         "AI": {f: "" for f in CONSULTATION_FIELDS},
-        "visitpad": {},
+        "visitpad": json.loads(json.dumps(DEFAULT_STATE["visitpad"])),
         "new_additions": [],
     }
 
