@@ -13,9 +13,14 @@ export default function App() {
   const [control, setControl] = useState({ ocr_enabled: true, processing: false })
   const [clearTick, setClearTick] = useState(0)
   const [pageId, setPageId] = useState('1')
+  const [copyStatus, setCopyStatus] = useState(null)
+  const [manualCopyText, setManualCopyText] = useState(null)
+  const [hasLastImage, setHasLastImage] = useState(false)
   const seqRef = useRef(0)
   const wsClientRef = useRef(null)
   const canvasRef = useRef(null)
+  const manualCopyRef = useRef(null)
+  const lastImageBase64Ref = useRef(null)
 
   useEffect(() => {
     fetchControl(SESSION_ID).then(setControl).catch(() => {})
@@ -42,6 +47,130 @@ export default function App() {
     }
   }, [])
 
+  async function copyToClipboard(text) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  function copyViaVisibleTextarea(text) {
+    setManualCopyText(text)
+    return new Promise((resolve) => {
+      window.requestAnimationFrame(() => {
+        try {
+          const ta = manualCopyRef.current
+          if (!ta) {
+            resolve(false)
+            return
+          }
+          ta.focus({ preventScroll: true })
+          ta.select()
+          ta.setSelectionRange(0, ta.value.length)
+          resolve(document.execCommand('copy'))
+        } catch {
+          resolve(false)
+        }
+      })
+    })
+  }
+
+  function flashCopyStatus(message) {
+    setCopyStatus(message)
+    window.clearTimeout(flashCopyStatus._t)
+    flashCopyStatus._t = window.setTimeout(() => setCopyStatus(null), 1600)
+  }
+
+  function setLastImageBase64(imageBase64) {
+    lastImageBase64Ref.current = imageBase64
+    setHasLastImage(Boolean(imageBase64))
+  }
+
+  function getCurrentImageBase64() {
+    return canvasRef.current?.getSnapshot?.() || lastImageBase64Ref.current || null
+  }
+
+  function getDefaultBaseUrl() {
+    try {
+      const host = window.location.hostname || 'localhost'
+      const proto = window.location.protocol || 'http:'
+      return `${proto}//${host}:8010`
+    } catch {
+      return 'http://localhost:8010'
+    }
+  }
+
+  function buildIngestCurl(imageBase64, { force } = { force: true }) {
+    const sid = `curl-test-${new Date().toISOString().replace(/[:.]/g, '-')}`
+    const ts = new Date().toISOString()
+    const base = getDefaultBaseUrl()
+    const endpoint = force ? '/ingest-frame?force=1' : '/ingest-frame'
+    return [
+      `BASE='${base}'`,
+      `SID='${sid}'`,
+      `TS='${ts}'`,
+      `curl -sS -w "\\nHTTP %{http_code}\\n" -X POST "\${BASE}${endpoint}" \\`,
+      '  -H "Content-Type: application/json" \\',
+      '  --data-binary @- <<\'EOF\'',
+      `{"frame":"${imageBase64}","session_id":"${sid}","timestamp":"${ts}"}`,
+      'EOF',
+    ].join('\n')
+  }
+
+  async function handleCopyImageBase64() {
+    const b64 = getCurrentImageBase64()
+    if (!b64) {
+      setError('No image base64 available yet — draw something first.')
+      return
+    }
+    const ok = await copyToClipboard(b64)
+    if (!ok) {
+      setError('Copy failed — your browser blocked clipboard access.')
+      return
+    }
+    setLastImageBase64(b64)
+    flashCopyStatus('Copied image base64')
+  }
+
+  async function handleCopyCurlIngest() {
+    const b64 = getCurrentImageBase64()
+    console.log('[Copy curl] Step 1: getCurrentImageBase64() returned', b64 ? `${b64.slice(0, 50)}... (${b64.length} chars)` : 'null')
+    if (!b64) {
+      setError('No image base64 available yet — draw something first.')
+      return
+    }
+    const text = buildIngestCurl(b64, { force: true })
+    console.log('[Copy curl] Step 2: buildIngestCurl() generated', text.slice(0, 200), '...')
+    let ok = await copyToClipboard(text)
+    console.log('[Copy curl] Step 3: copyToClipboard() returned', ok)
+    if (!ok) ok = await copyViaVisibleTextarea(text)
+    console.log('[Copy curl] Step 4: copyViaVisibleTextarea() returned', ok)
+    if (!ok) {
+      setManualCopyText(text)
+      flashCopyStatus('Clipboard blocked — select curl below')
+      return
+    }
+    setManualCopyText(text)
+    setLastImageBase64(b64)
+    flashCopyStatus('Curl copied')
+  }
+
+  async function handleStopAndCopyCurl() {
+    setError(null)
+    try {
+      if (control.ocr_enabled || control.processing) {
+        const result = await stopOcr(SESSION_ID)
+        setControl(result.control)
+        setStatus('Stopped')
+      }
+    } catch {
+      // Even if stop fails, allow copying the curl for offline testing
+    }
+    await handleCopyCurlIngest()
+  }
+
   async function handleStop() {
     const result = await stopOcr(SESSION_ID)
     setControl(result.control)
@@ -63,6 +192,9 @@ export default function App() {
     setClearTick((x) => x + 1)
     setStructuredState(null)
     wsClientRef.current?.clear?.()
+    setLastImageBase64(null)
+    setCopyStatus(null)
+    setManualCopyText(null)
   }
 
   async function handleEndConsultation() {
@@ -74,6 +206,7 @@ export default function App() {
     setStatus('Processing')
     setError(null)
     try {
+      setLastImageBase64(snapshot)
       const pdfBase64 = await imageBase64ToPdfBase64(snapshot)
       const result = await endConsultation(SESSION_ID, [
         { page_id: pageId, data_base64: pdfBase64, mime: 'application/pdf' },
@@ -94,6 +227,7 @@ export default function App() {
 
   const onFrame = useMemo(() => {
     return (base64Png) => {
+      setLastImageBase64(base64Png)
       imageBase64ToPdfBase64(base64Png).then((pdfBase64) => {
         seqRef.current += 1
         wsClientRef.current?.sendFrame?.({
@@ -137,6 +271,15 @@ export default function App() {
             </button>
             <button
               type="button"
+              className="control-button control-button-warn"
+              onClick={handleStopAndCopyCurl}
+              disabled={!hasLastImage}
+              title={hasLastImage ? 'Stop OCR and copy curl for /ingest-frame (new session_id)' : 'Draw first to generate an image'}
+            >
+              Stop + Copy curl
+            </button>
+            <button
+              type="button"
               className="control-button"
               onClick={handleResume}
               disabled={control.ocr_enabled && !control.processing}
@@ -152,12 +295,57 @@ export default function App() {
             </button>
             <button
               type="button"
+              className="control-button"
+              onClick={handleCopyImageBase64}
+              disabled={!hasLastImage}
+              title={hasLastImage ? 'Copy current canvas image base64 (PNG)' : 'Draw first to generate an image'}
+            >
+              Copy image base64
+            </button>
+            <button
+              type="button"
+              className="control-button"
+              onClick={handleCopyCurlIngest}
+              disabled={!hasLastImage}
+              title={hasLastImage ? 'Copy curl for POST /ingest-frame (image base64)' : 'Draw first to generate an image'}
+            >
+              Copy curl
+            </button>
+            <button
+              type="button"
               className="control-button control-button-primary"
               onClick={handleEndConsultation}
             >
               End consultation
             </button>
           </div>
+          {copyStatus ? <div className="copy-status" role="status">{copyStatus}</div> : null}
+          {manualCopyText ? (
+            <div style={{ margin: '8px 0 14px' }}>
+              <div style={{ fontSize: 13, color: '#cbd5e1', marginBottom: 6 }}>
+                Copy is blocked in this browser context. Select the curl text below and copy manually.
+              </div>
+              <textarea
+                ref={manualCopyRef}
+                readOnly
+                value={manualCopyText}
+                onFocus={(e) => e.target.select()}
+                style={{
+                  width: '100%',
+                  minHeight: 140,
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace',
+                  fontSize: 12,
+                  lineHeight: 1.35,
+                  padding: 10,
+                  borderRadius: 8,
+                  border: '1px solid #3a3f5d',
+                  background: '#0b1020',
+                  color: '#e8e8e8',
+                  resize: 'vertical',
+                }}
+              />
+            </div>
+          ) : null}
           <Canvas
             ref={canvasRef}
             sessionId={SESSION_ID}
@@ -166,6 +354,7 @@ export default function App() {
             onStatus={setStatus}
             onError={setError}
             onFrame={onFrame}
+            onHasDrawn={(v) => setHasLastImage(Boolean(v))}
           />
         </div>
         <div className="right-panel">

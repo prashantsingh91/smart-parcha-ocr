@@ -13,9 +13,11 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     dhash_threshold: int = 4
     stability_frames: int = 1
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.1-flash-lite-preview"
     use_merge_state: bool = False  # True = Phase 2 (merge); False = Phase 1 (replace)
     live_structured_interval_seconds: int = 5  # fallback interval for live sessions
+    # When True, batch-match visitpad medicine + test names with Gemini (falls back to CSV fuzzy on failure).
+    gemini_catalog_match_enabled: bool = False
 
     class Config:
         env_file = _env_path()

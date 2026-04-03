@@ -125,6 +125,7 @@ export default function ExtractedFieldsPanel({ structuredState }) {
           background: '#fafafa',
           borderRadius: 8,
           border: '1px solid #e0e0e0',
+          color: '#111827',
         }}
       >
         {(() => {
@@ -158,7 +159,7 @@ export default function ExtractedFieldsPanel({ structuredState }) {
             if (!hasRows) return <div style={emptyStyle}>—</div>
             return (
               <div style={{ overflowX: 'auto' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13, color: '#111827' }}>
                   <thead>
                     <tr>
                       {columns.map((c) => (
@@ -172,7 +173,7 @@ export default function ExtractedFieldsPanel({ structuredState }) {
                     {rows.map((r, idx) => (
                       <tr key={idx}>
                         {columns.map((c) => (
-                          <td key={c.key} style={{ padding: '6px 8px', borderBottom: '1px solid #eee', verticalAlign: 'top' }}>
+                          <td key={c.key} style={{ padding: '6px 8px', borderBottom: '1px solid #eee', verticalAlign: 'top', color: '#111827' }}>
                             {r?.[c.key] === null || r?.[c.key] === undefined || r?.[c.key] === '' ? '—' : String(r[c.key])}
                           </td>
                         ))}

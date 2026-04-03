@@ -165,5 +165,6 @@ __marimo__/
 # RxLens — project-specific
 backend/.venv/
 backend/.env
+backend/captured_frames/
 frontend/node_modules/
 .env.local

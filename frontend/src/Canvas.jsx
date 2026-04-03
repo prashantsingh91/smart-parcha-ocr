@@ -2,7 +2,10 @@ import React, { useRef, useEffect, useState, useCallback, forwardRef, useImperat
 
 const CAPTURE_INTERVAL_MS = 1500
 
-const Canvas = forwardRef(function Canvas({ sessionId, ocrEnabled, clearTick, onStatus, onError, onFrame }, ref) {
+const Canvas = forwardRef(function Canvas(
+  { sessionId, ocrEnabled, clearTick, onStatus, onError, onFrame, onHasDrawn },
+  ref
+) {
   const canvasRef = useRef(null)
   const [drawing, setDrawing] = useState(false)
   const [hasDrawn, setHasDrawn] = useState(false)
@@ -38,6 +41,7 @@ const Canvas = forwardRef(function Canvas({ sessionId, ocrEnabled, clearTick, on
     inFlightRef.current = false
     onError?.(null)
     onStatus?.(ocrEnabled ? 'Watching' : 'Stopped')
+    onHasDrawn?.(false)
   }, [clearTick, resetCanvas, onError, onStatus, ocrEnabled])
 
   useImperativeHandle(ref, () => ({
@@ -60,6 +64,7 @@ const Canvas = forwardRef(function Canvas({ sessionId, ocrEnabled, clearTick, on
     ctx.moveTo(x, y)
     setDrawing(true)
     setHasDrawn(true)
+    onHasDrawn?.(true)
   }
 
   const onMouseMove = (e) => {

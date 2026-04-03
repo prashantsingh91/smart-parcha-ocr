@@ -7,12 +7,18 @@ import io
 import asyncio
 import json
 import logging
+import time
 from contextlib import suppress
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# Request/response logging -> local file (see lifespan). Large base64 fields are replaced with lengths only.
+request_file_logger = logging.getLogger("smartparcha.requests")
+_LOG_BODY_MAX_CHARS = 16000
 
 from fastapi import FastAPI, Request
 from fastapi import WebSocket, WebSocketDisconnect
@@ -20,14 +26,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
+from starlette.responses import Response
 
 from config import get_settings
+from frame_capture import record_frame_capture_async
 from ingest import (
     get_frame_hash_from_pil,
     normalize_frame_to_base64_pdf,
     normalize_frame_to_pdf_bytes,
     pdf_b64_to_pil_for_hash,
+    reset_http_ingest_metadata,
     reset_session_metadata,
+    should_process_http_ingest,
     should_trigger_ocr,
 )
 from ocr import extract_prescription_phase1, extract_prescription_phase2
@@ -48,6 +58,16 @@ from state import (
 # SSE subscribers: session_id -> queue
 _sse_queues: dict[str, asyncio.Queue] = {}
 
+# One Gemini OCR at a time process-wide; extra requests wait (FIFO) instead of running in parallel.
+_global_ocr_lock: asyncio.Lock | None = None
+
+
+def _get_global_ocr_lock() -> asyncio.Lock:
+    global _global_ocr_lock
+    if _global_ocr_lock is None:
+        _global_ocr_lock = asyncio.Lock()
+    return _global_ocr_lock
+
 
 def _broadcast_state(session_id: str, state: dict[str, Any]) -> None:
     q = _sse_queues.get(session_id)
@@ -65,9 +85,70 @@ def _broadcast_state(session_id: str, state: dict[str, Any]) -> None:
                 return
 
 
+def _configure_request_file_logging() -> Path:
+    log_dir = Path(__file__).resolve().parent / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / "requests.log"
+    if not request_file_logger.handlers:
+        fh = logging.FileHandler(log_path, encoding="utf-8")
+        fh.setFormatter(
+            logging.Formatter(
+                "%(asctime)s | %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
+        )
+        request_file_logger.addHandler(fh)
+        request_file_logger.setLevel(logging.INFO)
+        request_file_logger.propagate = False
+    logger.info("HTTP request log: %s", log_path)
+    return log_path
+
+
+def _redact_large_json(obj: Any) -> Any:
+    """Shorten huge base64 strings in nested dict/list for logging."""
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if isinstance(v, str) and k in ("frame", "data_base64") and len(v) > 120:
+                out[k] = f"<base64 chars={len(v)}>"
+            elif isinstance(v, dict):
+                out[k] = _redact_large_json(v)
+            elif isinstance(v, list):
+                out[k] = _redact_large_json(v)
+            else:
+                out[k] = v
+        return out
+    if isinstance(obj, list):
+        return [_redact_large_json(x) for x in obj]
+    return obj
+
+
+def _summarize_http_body(raw: bytes, content_type: str | None) -> str:
+    if not raw:
+        return "-"
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct in ("application/pdf",) or "octet-stream" in ct:
+        return f"<binary ct={ct or '?'} bytes={len(raw)}>"
+    if ct == "application/json" or raw[:1] in (b"{", b"["):
+        try:
+            text = raw.decode("utf-8")
+            parsed = json.loads(text)
+            out = json.dumps(_redact_large_json(parsed), ensure_ascii=False)
+            if len(out) > _LOG_BODY_MAX_CHARS:
+                return out[:_LOG_BODY_MAX_CHARS] + f"...<truncated chars={len(out)}>"
+            return out
+        except Exception:
+            pass
+    text = raw.decode("utf-8", errors="replace")
+    if len(text) > _LOG_BODY_MAX_CHARS:
+        return text[:_LOG_BODY_MAX_CHARS] + f"...<truncated bytes={len(raw)}>"
+    return text
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     get_settings()
+    _configure_request_file_logging()
     yield
     _sse_queues.clear()
 
@@ -80,6 +161,60 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def _log_http_request_response(request: Request, call_next):
+    req_ct = request.headers.get("content-type")
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        req_bytes = await request.body()
+
+        async def receive():
+            return {"type": "http.request", "body": req_bytes, "more_body": False}
+
+        request = Request(request.scope, receive)
+        req_body_log = _summarize_http_body(req_bytes, req_ct)
+    else:
+        req_body_log = "-"
+
+    start = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    client = request.client.host if request.client else "-"
+    path_qs = request.url.path
+    if request.url.query:
+        path_qs = f"{path_qs}?{request.url.query}"
+    resp_ct_full = response.headers.get("content-type") or "-"
+    resp_ct = resp_ct_full.split(";", 1)[0].strip() if resp_ct_full else "-"
+
+    if "text/event-stream" in resp_ct_full:
+        resp_body_log = "<event-stream not buffered>"
+    else:
+        chunks: list[bytes] = []
+        async for part in response.body_iterator:
+            chunks.append(part)
+        resp_bytes = b"".join(chunks)
+        resp_body_log = _summarize_http_body(resp_bytes, resp_ct_full)
+        response = Response(
+            content=resp_bytes,
+            status_code=response.status_code,
+            headers=dict(response.headers),
+            media_type=response.media_type,
+            background=getattr(response, "background", None),
+        )
+
+    request_file_logger.info(
+        "%s | %s %s -> %s | %s | %.0fms\n  request_body: %s\n  response_body: %s",
+        client,
+        request.method,
+        path_qs,
+        response.status_code,
+        resp_ct,
+        elapsed_ms,
+        req_body_log,
+        resp_body_log,
+    )
+    return response
 
 
 class IngestFrameRequest(BaseModel):
@@ -114,17 +249,34 @@ def health():
 
 
 @app.post("/ingest-frame")
-async def ingest_frame(body: IngestFrameRequest, force: int = 0):
+async def ingest_frame(request: Request, body: IngestFrameRequest, force: int = 0):
     """
-    Accept a canvas frame. Run dHash + stability buffer; when stable, run OCR
-    and update prescription state. State updates are streamed via GET /state.
-    Query param force=1 skips the stability check and always runs OCR (useful for curl/testing).
+    Accept a canvas frame. Without force=1, HTTP clients skip OCR when the raw
+    frame base64 matches both of the last two submissions (SHA-256). force=1
+    bypasses that check entirely. Dedup runs BEFORE normalization to avoid
+    wasted CPU on duplicate frames.
     """
     session_id = body.session_id
+
+    # --- Early dedup on raw base64 (before expensive normalization) ---
+    if not force and not should_process_http_ingest(session_id, body.frame):
+        return {
+            "success": True,
+            "status": "skipped",
+            "reason": "unchanged_vs_previous_two",
+            "control": get_control(session_id),
+            "data": get_state(session_id),
+        }
+
     try:
         base64_pdf = normalize_frame_to_base64_pdf(body.frame)
     except Exception as e:
         return {"success": False, "message": f"invalid_frame: {e}", "data": get_state(session_id), "control": get_control(session_id)}
+
+    try:
+        await record_frame_capture_async(body.frame, session_id, request.url.scheme)
+    except Exception:
+        logger.exception("frame_capture failed (ingest-frame)")
 
     allowed, reason, revision = begin_ocr_job(session_id)
     if not allowed:
@@ -132,26 +284,21 @@ async def ingest_frame(body: IngestFrameRequest, force: int = 0):
         return {"success": True, "status": reason, "control": get_control(session_id), "data": state}
 
     try:
-        if not force and not should_trigger_ocr(session_id, base64_pdf):
-            return {
-                "success": True,
-                "status": "skipped",
-                "reason": "unchanged_vs_previous_two_or_unstable",
-                "control": get_control(session_id),
-                "data": get_state(session_id),
-            }
 
         settings = get_settings()
         use_merge = getattr(settings, "use_merge_state", False)
 
-        if use_merge:
-            previous = get_state(session_id)
-            previous_json = json.dumps(previous, ensure_ascii=False)
-            extraction = extract_prescription_phase2(base64_pdf, previous_json)
-            state = set_state_phase2(session_id, extraction)
-        else:
-            extraction = extract_prescription_phase1(base64_pdf)
-            state = set_state_phase1(session_id, extraction)
+        async with _get_global_ocr_lock():
+            if use_merge:
+                previous = get_state(session_id)
+                previous_json = json.dumps(previous, ensure_ascii=False)
+                extraction = await asyncio.to_thread(
+                    extract_prescription_phase2, base64_pdf, previous_json
+                )
+                state = set_state_phase2(session_id, extraction)
+            else:
+                extraction = await asyncio.to_thread(extract_prescription_phase1, base64_pdf)
+                state = set_state_phase1(session_id, extraction)
         if not should_apply_ocr_result(session_id, revision):
             return {"success": True, "status": "cancelled", "control": get_control(session_id), "data": get_state(session_id)}
         _broadcast_state(session_id, state)
@@ -274,16 +421,21 @@ async def ws_live(ws: WebSocket):
                 if not allowed:
                     continue
                 try:
-                    previous = get_state(session_id)
-                    ai_prev = previous.get("AI") if isinstance(previous.get("AI"), dict) else {}
-                    is_empty = not any((ai_prev.get(f) or "").strip() for f in CONSULTATION_FIELDS)
-                    if is_empty:
-                        extraction = extract_prescription_phase1(pdf_b64)
-                        structured_state = set_state_phase1(session_id, extraction)
-                    else:
-                        previous_json = json.dumps(previous, ensure_ascii=False)
-                        extraction = extract_prescription_phase2(pdf_b64, previous_json)
-                        structured_state = set_state_phase2(session_id, extraction)
+                    async with _get_global_ocr_lock():
+                        previous = get_state(session_id)
+                        ai_prev = previous.get("AI") if isinstance(previous.get("AI"), dict) else {}
+                        is_empty = not any((ai_prev.get(f) or "").strip() for f in CONSULTATION_FIELDS)
+                        if is_empty:
+                            extraction = await asyncio.to_thread(
+                                extract_prescription_phase1, pdf_b64
+                            )
+                            structured_state = set_state_phase1(session_id, extraction)
+                        else:
+                            previous_json = json.dumps(previous, ensure_ascii=False)
+                            extraction = await asyncio.to_thread(
+                                extract_prescription_phase2, pdf_b64, previous_json
+                            )
+                            structured_state = set_state_phase2(session_id, extraction)
                     if not should_apply_ocr_result(session_id, revision):
                         continue
                     last_structured_hash = h
@@ -305,16 +457,19 @@ async def ws_live(ws: WebSocket):
 
     async def _run_ocr_for_live(page_id: str, pdf_b64: str, revision: int) -> None:
         try:
-            previous = get_state(session_id)
-            ai_prev = previous.get("AI") if isinstance(previous.get("AI"), dict) else {}
-            is_empty = not any((ai_prev.get(f) or "").strip() for f in CONSULTATION_FIELDS)
-            if is_empty:
-                extraction = extract_prescription_phase1(pdf_b64)
-                structured_state = set_state_phase1(session_id, extraction)
-            else:
-                previous_json = json.dumps(previous, ensure_ascii=False)
-                extraction = extract_prescription_phase2(pdf_b64, previous_json)
-                structured_state = set_state_phase2(session_id, extraction)
+            async with _get_global_ocr_lock():
+                previous = get_state(session_id)
+                ai_prev = previous.get("AI") if isinstance(previous.get("AI"), dict) else {}
+                is_empty = not any((ai_prev.get(f) or "").strip() for f in CONSULTATION_FIELDS)
+                if is_empty:
+                    extraction = await asyncio.to_thread(extract_prescription_phase1, pdf_b64)
+                    structured_state = set_state_phase1(session_id, extraction)
+                else:
+                    previous_json = json.dumps(previous, ensure_ascii=False)
+                    extraction = await asyncio.to_thread(
+                        extract_prescription_phase2, pdf_b64, previous_json
+                    )
+                    structured_state = set_state_phase2(session_id, extraction)
             if not should_apply_ocr_result(session_id, revision):
                 return
             _broadcast_state(session_id, structured_state)
@@ -361,6 +516,7 @@ async def ws_live(ws: WebSocket):
             if mtype == "clear":
                 clear_session_state(session_id)
                 reset_session_metadata(session_id)
+                reset_http_ingest_metadata(session_id)
                 for pid in list(latest_pdf_by_page.keys()):
                     reset_session_metadata(f"{session_id}:{pid}")
                 latest_pdf_by_page.clear()
@@ -390,6 +546,12 @@ async def ws_live(ws: WebSocket):
             except Exception as e:
                 await _send({"type": "error", "scope": "frame", "detail": f"invalid_frame: {e}"})
                 continue
+
+            try:
+                ws_scheme = ws.scope.get("scheme") or "ws"
+                await record_frame_capture_async(data_b64, session_id, ws_scheme)
+            except Exception:
+                logger.exception("frame_capture failed (websocket)")
 
             latest_pdf_by_page[page_id] = base64_pdf
             meta_session_id = f"{session_id}:{page_id}"
@@ -439,6 +601,7 @@ def control_clear(body: SessionRequest):
     """
     clear_session_state(body.session_id)
     reset_session_metadata(body.session_id)
+    reset_http_ingest_metadata(body.session_id)
     structured_state = get_state(body.session_id)
     _broadcast_state(body.session_id, structured_state)
     return {
@@ -459,19 +622,24 @@ async def end_consultation(body: EndConsultationRequest):
         return {"success": False, "message": "pages_required"}
     session_id = body.session_id
     try:
-        for i, page in enumerate(body.pages):
-            base64_pdf = normalize_frame_to_base64_pdf(page.data_base64)
-            previous = get_state(session_id)
-            is_first = i == 0
-            ai_prev = previous.get("AI") if isinstance(previous.get("AI"), dict) else {}
-            has_any = any((ai_prev.get(f) or "").strip() for f in CONSULTATION_FIELDS)
-            if is_first and not has_any:
-                extraction = extract_prescription_phase1(base64_pdf)
-                set_state_phase1(session_id, extraction)
-            else:
-                previous_json = json.dumps(previous, ensure_ascii=False)
-                extraction = extract_prescription_phase2(base64_pdf, previous_json)
-                set_state_phase2(session_id, extraction)
+        async with _get_global_ocr_lock():
+            for i, page in enumerate(body.pages):
+                base64_pdf = normalize_frame_to_base64_pdf(page.data_base64)
+                previous = get_state(session_id)
+                is_first = i == 0
+                ai_prev = previous.get("AI") if isinstance(previous.get("AI"), dict) else {}
+                has_any = any((ai_prev.get(f) or "").strip() for f in CONSULTATION_FIELDS)
+                if is_first and not has_any:
+                    extraction = await asyncio.to_thread(
+                        extract_prescription_phase1, base64_pdf
+                    )
+                    set_state_phase1(session_id, extraction)
+                else:
+                    previous_json = json.dumps(previous, ensure_ascii=False)
+                    extraction = await asyncio.to_thread(
+                        extract_prescription_phase2, base64_pdf, previous_json
+                    )
+                    set_state_phase2(session_id, extraction)
         final_state = get_state(session_id)
         _broadcast_state(session_id, final_state)
         return {"success": True, "data": final_state}

@@ -3,6 +3,7 @@
 This module normalizes incoming frames to a single-page PDF for downstream OCR.
 """
 import base64
+import hashlib
 import io
 from typing import Any
 
@@ -14,6 +15,9 @@ from config import get_settings
 
 # Per-session state: last 2 hashes and consecutive "changed" count
 _sessions: dict[str, dict[str, Any]] = {}
+
+# HTTP POST /ingest-frame only: last two SHA-256 digests of normalized PDF base64.
+_http_ingest_last_two: dict[str, list[str]] = {}
 
 
 def _b64decode(payload: str) -> bytes:
@@ -145,3 +149,36 @@ def get_session_metadata(session_id: str) -> dict[str, Any]:
 def reset_session_metadata(session_id: str) -> dict[str, Any]:
     _sessions.pop(session_id, None)
     return get_session_metadata(session_id)
+
+
+def reset_http_ingest_metadata(session_id: str) -> None:
+    """Clear rolling frame history used by POST /ingest-frame skip logic."""
+    _http_ingest_last_two.pop(session_id, None)
+
+
+def should_process_http_ingest(session_id: str, raw_base64: str) -> bool:
+    """
+    For HTTP POST /ingest-frame when force=0 only: run OCR unless the current
+    frame is byte-identical to *both* of the last two submissions.
+
+    We hash the raw incoming base64 (before PDF normalization) because identical
+    canvases already produce byte-identical PNGs — no need for the expensive
+    normalize step.  This lets us skip early and avoid wasted CPU.
+
+    Do not call when force=1 — that path must bypass this logic and leave
+    _http_ingest_last_two unchanged.
+    """
+    cur_sha = hashlib.sha256(raw_base64.encode("ascii")).hexdigest()
+    buf = _http_ingest_last_two.setdefault(session_id, [])
+
+    if len(buf) < 2:
+        buf.append(cur_sha)
+        return True
+
+    last2, last1 = buf[-2], buf[-1]
+    if cur_sha == last2 == last1:
+        buf[:] = [last1, cur_sha]
+        return False
+
+    buf[:] = [last1, cur_sha]
+    return True

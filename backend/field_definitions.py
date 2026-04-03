@@ -39,7 +39,7 @@ def _load_csv_column(filepath: Path, column: str) -> list[str]:
 def get_medicine_names() -> list[str]:
     global _medicines_cache
     if _medicines_cache is None:
-        _medicines_cache = _load_csv_column(DATA_DIR / "medicines.csv", "name")
+        _medicines_cache = _load_csv_column(DATA_DIR / "medicines_updated.csv", "name")
     return _medicines_cache
 
 

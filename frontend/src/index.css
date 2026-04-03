@@ -102,6 +102,12 @@ body {
   margin-bottom: 14px;
 }
 
+.copy-status {
+  margin: -4px 0 10px;
+  font-size: 13px;
+  color: #a7f3d0;
+}
+
 .control-button {
   border: 1px solid #3a3f5d;
   background: #2d2d44;

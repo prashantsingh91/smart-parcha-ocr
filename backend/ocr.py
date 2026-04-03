@@ -13,6 +13,7 @@ from PIL import Image
 
 from config import get_settings
 from field_definitions import build_prompt_constraints, get_medicine_names, get_test_names
+from gemini_catalog_match import match_visitpad_names
 from state import CONSULTATION_FIELDS
 
 logger = logging.getLogger(__name__)
@@ -20,7 +21,8 @@ logger = logging.getLogger(__name__)
 AI_JSON_SHAPE = "{\n  " + ",\n  ".join(f'"{k}": ""' for k in CONSULTATION_FIELDS) + "\n}"
 
 # Fallback chain if primary model fails
-FALLBACK_MODELS = ("gemini-2.5-flash-lite", "gemini-2.5-pro")
+# Tried in order if primary (GEMINI_MODEL) errors — keep 2.5 family as stable backup.
+FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.5-pro")
 
 _AI_EXTRACTION_RULES = """
 AI (legacy) formatting:
@@ -402,6 +404,71 @@ def _match_csv_name(v: Any, reference: list[str]) -> str:
     return s  # keep original if no match
 
 
+def _visitpad_gemini_catalog_maps(out: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
+    """If enabled in settings, batch-call Gemini for medicine + test name alignment."""
+    try:
+        settings = get_settings()
+    except Exception:
+        return {}, {}
+    if not settings.gemini_catalog_match_enabled:
+        return {}, {}
+
+    med_inputs: list[str] = []
+    for r in out.get("medicalHistory", {}).get("previousMedication", []) or []:
+        if isinstance(r, dict):
+            s = _norm_str(r.get("medicine"))
+            if s:
+                med_inputs.append(s)
+    for r in out.get("medicines", []) or []:
+        if isinstance(r, dict):
+            s = _norm_str(r.get("medicine"))
+            if s:
+                med_inputs.append(s)
+
+    test_inputs: list[str] = []
+    for r in out.get("testsRequired", []) or []:
+        if isinstance(r, dict):
+            for key in ("test", "name"):
+                s = _norm_str(r.get(key))
+                if s:
+                    test_inputs.append(s)
+
+    try:
+        return match_visitpad_names(
+            med_inputs,
+            test_inputs,
+            get_medicine_names(),
+            get_test_names(),
+            api_key=settings.gemini_api_key,
+            model_name=settings.gemini_model,
+        )
+    except Exception as e:
+        logger.warning("visitpad Gemini catalog match skipped: %s", e)
+        return {}, {}
+
+
+def _resolve_medicine_name(raw: Any, gemini_map: dict[str, str], reference: list[str]) -> str:
+    s = _norm_str(raw)
+    if not s:
+        return ""
+    if gemini_map and s in gemini_map:
+        g = _norm_str(gemini_map[s])
+        if g:
+            return g
+    return _match_csv_name(s, reference)
+
+
+def _resolve_test_field(raw: Any, gemini_map: dict[str, str], reference: list[str]) -> str:
+    s = _norm_str(raw)
+    if not s:
+        return ""
+    if gemini_map and s in gemini_map:
+        g = _norm_str(gemini_map[s])
+        if g:
+            return g
+    return _match_csv_name(s, reference)
+
+
 _ENUM_SEVERITY = ["mild", "moderate", "severe"]
 _ENUM_DURATION_UNIT = ["hours", "days", "weeks", "months", "years"]
 _ENUM_CHRONIC = [
@@ -569,17 +636,6 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
         out["medicalHistory"]["previousMedication"] = clean_list(
             "previousMedication", mh.get("previousMedication"), ("medicine",)
         )
-        for r in out["medicalHistory"]["previousMedication"]:
-            r["medicine"] = _match_csv_name(r.get("medicine"), get_medicine_names())
-            r["type"] = _norm_enum(r.get("type"), _ENUM_MED_TYPE)
-            r["strength"] = _norm_str(r.get("strength"))
-            r["dose"] = _norm_str(r.get("dose"))
-            r["days"] = int(_as_number(r.get("days")))
-            r["frequency"] = _norm_enum(r.get("frequency"), _ENUM_FREQ, synonyms=_FREQ_SYNONYMS)
-            r["TOA"] = _norm_enum(r.get("TOA"), _ENUM_SOS, synonyms=_SOS_SYNONYMS)
-            r["quantity"] = int(_as_number(r.get("quantity")))
-            r["route"] = _norm_enum(r.get("route"), _ENUM_ROUTE, synonyms=_ROUTE_SYNONYMS)
-            r["method"] = _norm_enum(r.get("method"), _ENUM_METHOD, synonyms=_METHOD_SYNONYMS)
         out["medicalHistory"]["previousMedicalProcedure"] = clean_list(
             "previousMedicalProcedure", mh.get("previousMedicalProcedure"), ("procedure",)
         )
@@ -616,8 +672,26 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
         prescription.get("medicines"),
         ("medicine",),
     )
+    out["testsRequired"] = clean_list("testsRequired", prescription.get("testsRequired"), ("test",))
+
+    _g_med, _g_test = _visitpad_gemini_catalog_maps(out)
+    _med_ref = get_medicine_names()
+    _test_ref = get_test_names()
+
+    for r in out["medicalHistory"]["previousMedication"]:
+        r["medicine"] = _resolve_medicine_name(r.get("medicine"), _g_med, _med_ref)
+        r["type"] = _norm_enum(r.get("type"), _ENUM_MED_TYPE)
+        r["strength"] = _norm_str(r.get("strength"))
+        r["dose"] = _norm_str(r.get("dose"))
+        r["days"] = int(_as_number(r.get("days")))
+        r["frequency"] = _norm_enum(r.get("frequency"), _ENUM_FREQ, synonyms=_FREQ_SYNONYMS)
+        r["TOA"] = _norm_enum(r.get("TOA"), _ENUM_SOS, synonyms=_SOS_SYNONYMS)
+        r["quantity"] = int(_as_number(r.get("quantity")))
+        r["route"] = _norm_enum(r.get("route"), _ENUM_ROUTE, synonyms=_ROUTE_SYNONYMS)
+        r["method"] = _norm_enum(r.get("method"), _ENUM_METHOD, synonyms=_METHOD_SYNONYMS)
+
     for r in out["medicines"]:
-        r["medicine"] = _match_csv_name(r.get("medicine"), get_medicine_names())
+        r["medicine"] = _resolve_medicine_name(r.get("medicine"), _g_med, _med_ref)
         r["type"] = _norm_enum(r.get("type"), _ENUM_MED_TYPE)
         r["dosage"] = _norm_str(r.get("dosage"))
         r["frequency"] = _norm_enum(r.get("frequency"), _ENUM_FREQ, synonyms=_FREQ_SYNONYMS)
@@ -627,10 +701,9 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
         r["route"] = _norm_enum(r.get("route"), _ENUM_ROUTE, synonyms=_ROUTE_SYNONYMS)
         r["method"] = _norm_enum(r.get("method"), _ENUM_METHOD, synonyms=_METHOD_SYNONYMS)
 
-    out["testsRequired"] = clean_list("testsRequired", prescription.get("testsRequired"), ("test",))
     for r in out["testsRequired"]:
-        r["test"] = _match_csv_name(r.get("test"), get_test_names())
-        r["name"] = _match_csv_name(r.get("name"), get_test_names())
+        r["test"] = _resolve_test_field(r.get("test"), _g_test, _test_ref)
+        r["name"] = _resolve_test_field(r.get("name"), _g_test, _test_ref)
         r["byWhen"] = _norm_str(r.get("byWhen"))
         r["instructions"] = _norm_str(r.get("instructions"))
         r["status"] = _norm_enum(r.get("status"), _ENUM_STATUS)
