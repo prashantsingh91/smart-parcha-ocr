@@ -2,6 +2,7 @@ import React from 'react'
 
 const CONSULTATION_FIELDS = [
   { key: 'chief_complaints', label: 'Chief Complaints', multiline: true },
+  { key: 'hospital_name', label: 'Hospital / facility (letterhead)' },
   { key: 'medical_history', label: 'Medical History', multiline: true },
   { key: 'diagnosis', label: 'Diagnosis' },
   {

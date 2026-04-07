@@ -38,6 +38,11 @@ Medication dosage guidance (for AI.medications and AI.previous_medications):
 - Use standard/generic or common brand names only when you are confident the text refers to a real pharmaceutical.
   - If unclear/non-standard/unlikely: transcribe exactly as written and suffix " [unverified]".
 - Do not invent drugs or doses not supported by the page.
+
+Hospital / facility (AI.hospital_name and visitpad.prescription.hospitalName):
+- If a hospital, clinic, lab, or practice name appears on letterhead, logo line, header, or footer, transcribe it exactly in BOTH AI.hospital_name and visitpad.prescription.hospitalName (same text).
+- This is the issuing facility on the document, not the same as refer_to_hospital (referral destination).
+- If none is visible, use "".
 """
 
 _VISITPAD_RULES = """
@@ -61,6 +66,7 @@ _VISITPAD_SCHEMA = """
 visitpad object shape (always include; use empty defaults if not found):
 {
   "prescription": {
+    "hospitalName": "<text>",
     "vitals": { "bloodPressure": {"systolic": 0, "diastolic": 0}, "pulseRate": 0, "temperature": 0, "oxygenSaturation": 0, "respiratoryRate": 0, "height": 0, "weight": 0, "bmi": "", "rbs": "" },
     "chiefComplaints": [{"complaint":"<text>","severity":"<text>","duration":"<text>","durationUnit":"<text>","notes":"<text>"}],
     "medicalHistory": {
@@ -112,6 +118,7 @@ Enum guidance (use these exact strings when applicable; else use ""):
 def _visitpad_template() -> dict[str, Any]:
     return {
         "prescription": {
+            "hospitalName": "",
             "vitals": {
                 "bloodPressure": {"systolic": 0, "diastolic": 0},
                 "pulseRate": 0,
@@ -597,6 +604,8 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
         return out_rows
 
     out = tpl["prescription"]
+
+    out["hospitalName"] = _norm_str(prescription.get("hospitalName"))
 
     vitals = prescription.get("vitals")
     if isinstance(vitals, dict):

@@ -1,17 +1,22 @@
 """
 RxLens — Real-time handwriting OCR for prescriptions.
 POST /ingest-frame: accept base64 image/PDF, normalize to PDF, then Gemini OCR.
+POST /ocr/prescription/extract-from-url: fetch JPG/PNG/PDF by URL, OCR, return hospital + tests.
 GET /state: SSE stream of prescription state updates.
 """
+import base64
 import io
 import asyncio
+import ipaddress
 import json
 import logging
+import socket
 import time
 from contextlib import suppress
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -24,7 +29,8 @@ from fastapi import FastAPI, Request
 from fastapi import WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+import httpx
+from pydantic import BaseModel, HttpUrl
 from sse_starlette.sse import EventSourceResponse
 from starlette.responses import Response
 
@@ -145,6 +151,92 @@ def _summarize_http_body(raw: bytes, content_type: str | None) -> str:
     return text
 
 
+MAX_IMAGE_URL_BYTES = 15 * 1024 * 1024
+
+
+def _assert_jpg_png_or_pdf(raw: bytes) -> None:
+    """JPG/JPEG, PNG, or PDF only (multi-page PDF uses first page downstream)."""
+    if len(raw) < 12:
+        raise ValueError("file_empty_or_too_short")
+    if raw[:4] == b"%PDF":
+        return
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return
+    if raw[:3] == b"\xff\xd8\xff":
+        return
+    raise ValueError("unsupported_file_type: expected JPG, PNG, or PDF")
+
+
+def _assert_fetchable_public_url(url: str) -> None:
+    """http(s) only; block loopback/private/resolved IPs (basic SSRF guard)."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("url_must_be_http_or_https")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("url_missing_host")
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror as e:
+        raise ValueError(f"cannot_resolve_host: {e}") from e
+    for item in infos:
+        ip_str = item[4][0]
+        with suppress(ValueError):
+            ip = ipaddress.ip_address(ip_str)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                raise ValueError("url_host_not_allowed")
+
+
+def _hospital_from_extraction(extraction: dict[str, Any]) -> str:
+    visitpad = extraction.get("visitpad") if isinstance(extraction.get("visitpad"), dict) else {}
+    presc = visitpad.get("prescription") if isinstance(visitpad.get("prescription"), dict) else {}
+    h = (presc.get("hospitalName") or "").strip()
+    if h:
+        return h
+    ai = extraction.get("AI") if isinstance(extraction.get("AI"), dict) else {}
+    return (ai.get("hospital_name") or "").strip()
+
+
+def _tests_from_extraction(extraction: dict[str, Any]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    visitpad = extraction.get("visitpad") if isinstance(extraction.get("visitpad"), dict) else {}
+    presc = visitpad.get("prescription") if isinstance(visitpad.get("prescription"), dict) else {}
+    rows = presc.get("testsRequired")
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            t = (row.get("test") or row.get("name") or "").strip()
+            if t and t not in seen:
+                seen.add(t)
+                ordered.append(t)
+    ai = extraction.get("AI") if isinstance(extraction.get("AI"), dict) else {}
+    raw = (ai.get("tests_required") or "").strip()
+    if raw:
+        for part in raw.split(","):
+            p = part.strip()
+            if p and p not in seen:
+                seen.add(p)
+                ordered.append(p)
+    return ordered
+
+
+async def _fetch_url_bytes(url: str) -> bytes:
+    timeout = httpx.Timeout(30.0, connect=10.0)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        async with client.stream("GET", url) as resp:
+            resp.raise_for_status()
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in resp.aiter_bytes():
+                total += len(chunk)
+                if total > MAX_IMAGE_URL_BYTES:
+                    raise ValueError("image_too_large")
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     get_settings()
@@ -238,6 +330,10 @@ class EndConsultationRequest(BaseModel):
     pages: list[EndConsultationPage]  # at least one; order preserved
 
 
+class ImageUrlExtractRequest(BaseModel):
+    image_url: HttpUrl
+
+
 @app.get("/health")
 def health():
     """Quick liveness check."""
@@ -246,6 +342,55 @@ def health():
         return {"status": "ok", "model": s.gemini_model, "key_set": bool(s.gemini_api_key)}
     except Exception as e:
         return {"status": "error", "detail": str(e)}
+
+
+@app.post("/ocr/prescription/extract-from-url")
+async def extract_prescription_from_url(body: ImageUrlExtractRequest):
+    """
+    Download a prescription file from a public URL (JPG, PNG, or PDF), run OCR once,
+    and return hospital name and lab tests. Multi-page PDFs use page 1 only.
+    """
+    url = str(body.image_url)
+    try:
+        await asyncio.to_thread(_assert_fetchable_public_url, url)
+    except ValueError as e:
+        return {"success": False, "message": str(e), "hospital_name": "", "tests": []}
+    try:
+        raw = await _fetch_url_bytes(url)
+    except httpx.HTTPStatusError as e:
+        return {
+            "success": False,
+            "message": f"fetch_failed_http_{e.response.status_code}",
+            "hospital_name": "",
+            "tests": [],
+        }
+    except (httpx.RequestError, ValueError) as e:
+        return {"success": False, "message": str(e), "hospital_name": "", "tests": []}
+    try:
+        await asyncio.to_thread(_assert_jpg_png_or_pdf, raw)
+    except ValueError as e:
+        return {"success": False, "message": str(e), "hospital_name": "", "tests": []}
+    b64 = base64.b64encode(raw).decode("ascii")
+    try:
+        base64_pdf = await asyncio.to_thread(normalize_frame_to_base64_pdf, b64)
+    except Exception as e:
+        return {
+            "success": False,
+            "message": f"invalid_image: {e}",
+            "hospital_name": "",
+            "tests": [],
+        }
+    try:
+        async with _get_global_ocr_lock():
+            extraction = await asyncio.to_thread(extract_prescription_phase1, base64_pdf)
+    except Exception as e:
+        logger.exception("extract_prescription_from_url OCR failed")
+        return {"success": False, "message": str(e), "hospital_name": "", "tests": []}
+    return {
+        "success": True,
+        "hospital_name": _hospital_from_extraction(extraction),
+        "tests": _tests_from_extraction(extraction),
+    }
 
 
 @app.post("/ingest-frame")

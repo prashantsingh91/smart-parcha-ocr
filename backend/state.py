@@ -9,6 +9,7 @@ from typing import Any
 # Consultation form fields (session + end-of-session extraction)
 CONSULTATION_FIELDS = [
     "chief_complaints",
+    "hospital_name",
     "medical_history",
     "diagnosis",
     "medications",
@@ -32,6 +33,7 @@ DEFAULT_STATE = {
     "AI": {f: "" for f in CONSULTATION_FIELDS},
     "visitpad": {
         "prescription": {
+            "hospitalName": "",
             "vitals": {
                 "bloodPressure": {"systolic": 0, "diastolic": 0},
                 "pulseRate": 0,
