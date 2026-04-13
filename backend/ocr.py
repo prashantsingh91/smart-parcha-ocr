@@ -29,6 +29,7 @@ AI (legacy) formatting:
 - Each AI field value is a single string.
 - If multiple distinct items apply to a field (several medicines, tests, diagnoses, complaints, referrals, etc.), join them with ", " (comma + space).
 - No bullet lists and no line breaks inside values.
+- refer_to_hospital: use for an explicit referral to another hospital when written; also put the printed clinic/hospital/facility name from the letterhead, header, logo block, or stamp when visible (if both appear, join with ", ").
 
 Medication dosage guidance (for AI.medications and AI.previous_medications):
 - Capture drug name plus dose and schedule whenever visible (handwriting or print), e.g. "Paracetamol 500 mg TDS".

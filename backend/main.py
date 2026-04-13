@@ -1,6 +1,7 @@
 """
 RxLens — Real-time handwriting OCR for prescriptions.
 POST /ingest-frame: accept base64 image/PDF, normalize to PDF, then Gemini OCR.
+POST /ocr/prescription/extract-from-url: fetch JPG/PNG/PDF by URL, OCR, return hospital + tests.
 GET /state: SSE stream of prescription state updates.
 """
 import io
@@ -53,6 +54,10 @@ from state import (
     set_state_phase2,
     should_apply_ocr_result,
     stop_ocr,
+)
+from prescription_url_extract import (
+    ImageUrlExtractRequest,
+    extract_prescription_from_image_url,
 )
 
 # SSE subscribers: session_id -> queue
@@ -246,6 +251,15 @@ def health():
         return {"status": "ok", "model": s.gemini_model, "key_set": bool(s.gemini_api_key)}
     except Exception as e:
         return {"status": "error", "detail": str(e)}
+
+
+@app.post("/ocr/prescription/extract-from-url")
+async def extract_prescription_from_url(body: ImageUrlExtractRequest):
+    """Delegates to prescription_url_extract (URL fetch → normalize → phase-1 OCR)."""
+    return await extract_prescription_from_image_url(
+        str(body.image_url),
+        get_ocr_lock=_get_global_ocr_lock,
+    )
 
 
 @app.post("/ingest-frame")
