@@ -32,12 +32,15 @@ from starlette.responses import Response
 from config import get_settings
 from frame_capture import record_frame_capture_async
 from ingest import (
+    frame_hash_from_pdf_b64,
     get_frame_hash_from_pil,
     normalize_frame_to_base64_pdf,
     normalize_frame_to_pdf_bytes,
     pdf_b64_to_pil_for_hash,
     reset_http_ingest_metadata,
     reset_session_metadata,
+    reset_settle_state,
+    should_ocr_on_settle,
     should_process_http_ingest,
     should_trigger_ocr,
 )
@@ -531,8 +534,10 @@ async def ws_live(ws: WebSocket):
                 clear_session_state(session_id)
                 reset_session_metadata(session_id)
                 reset_http_ingest_metadata(session_id)
+                reset_settle_state(session_id)
                 for pid in list(latest_pdf_by_page.keys()):
                     reset_session_metadata(f"{session_id}:{pid}")
+                    reset_settle_state(f"{session_id}:{pid}")
                 latest_pdf_by_page.clear()
                 last_structured_hash = None
                 await _send(
@@ -570,7 +575,20 @@ async def ws_live(ws: WebSocket):
             latest_pdf_by_page[page_id] = base64_pdf
             meta_session_id = f"{session_id}:{page_id}"
             triggered = False
-            if should_trigger_ocr(meta_session_id, base64_pdf):
+
+            # C settle-gate: OCR only once the page perceptually settles (or a
+            # max_wait liveness force), instead of on nearly every frame. This
+            # changes WHICH/WHEN frame is sent, never the bytes Gemini receives
+            # for a given call -> accuracy-neutral. Hash render is off-loop.
+            frame_hash = await asyncio.to_thread(frame_hash_from_pdf_b64, base64_pdf)
+            if should_ocr_on_settle(
+                meta_session_id,
+                frame_hash,
+                now=time.monotonic(),
+                threshold=settings.dhash_threshold,
+                stability=settings.stability_frames,
+                max_wait=settings.ocr_max_wait_seconds,
+            ):
                 allowed, _reason, revision = begin_ocr_job(session_id)
                 if allowed:
                     triggered = True
