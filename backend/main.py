@@ -62,6 +62,14 @@ from prescription_url_extract import (
     ImageUrlExtractRequest,
     extract_prescription_from_image_url,
 )
+from reqlog import ReqLog, is_anomaly
+from reqlog_helpers import (
+    _classify_gemini_error,
+    _count_populated,
+    _emit_req_log,
+    _hash_extraction,
+)
+from reqlog_lifespan import get_store, start_request_logging, stop_request_logging
 
 # SSE subscribers: session_id -> queue
 _sse_queues: dict[str, asyncio.Queue] = {}
@@ -155,9 +163,19 @@ def _summarize_http_body(raw: bytes, content_type: str | None) -> str:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    get_settings()
+    settings = get_settings()
     _configure_request_file_logging()
+    # Request-DB debug log: off-path; never blocks/breaks live requests.
+    await start_request_logging(
+        enabled=settings.request_log_enabled,
+        db_path=settings.request_log_db_path,
+        frame_dir=settings.request_frame_dir,
+        queue_max=settings.request_log_queue_max,
+        rows_days=settings.request_log_retention_days,
+        frames_days=settings.request_frame_retention_days,
+    )
     yield
+    await stop_request_logging()
     _sse_queues.clear()
 
 
@@ -274,57 +292,74 @@ async def ingest_frame(request: Request, body: IngestFrameRequest, force: int = 
     wasted CPU on duplicate frames.
     """
     session_id = body.session_id
-
-    # --- Early dedup on raw base64 (before expensive normalization) ---
-    if not force and not should_process_http_ingest(session_id, body.frame):
-        return {
-            "success": True,
-            "status": "skipped",
-            "reason": "unchanged_vs_previous_two",
-            "control": get_control(session_id),
-            "data": get_state(session_id),
-        }
-
+    r = ReqLog(
+        source="http:/ingest-frame",
+        session_id=session_id,
+        client_ip=request.client.host if request.client else None,
+        payload_bytes=len(body.frame or ""),
+    )
+    revision = None
     try:
-        base64_pdf = normalize_frame_to_base64_pdf(body.frame)
-    except Exception as e:
-        return {"success": False, "message": f"invalid_frame: {e}", "data": get_state(session_id), "control": get_control(session_id)}
+        # --- Early dedup on raw base64 (before expensive normalization) ---
+        if not force and not should_process_http_ingest(session_id, body.frame):
+            r.set_decision("deduped")
+            return {
+                "success": True,
+                "status": "skipped",
+                "reason": "unchanged_vs_previous_two",
+                "control": get_control(session_id),
+                "data": get_state(session_id),
+            }
 
-    try:
-        await record_frame_capture_async(body.frame, session_id, request.url.scheme)
-    except Exception:
-        logger.exception("frame_capture failed (ingest-frame)")
+        try:
+            base64_pdf = normalize_frame_to_base64_pdf(body.frame)
+        except Exception as e:
+            r.set_error(stage="normalize", type_=type(e).__name__, detail=str(e))
+            return {"success": False, "message": f"invalid_frame: {e}", "data": get_state(session_id), "control": get_control(session_id)}
 
-    allowed, reason, revision = begin_ocr_job(session_id)
-    if not allowed:
-        state = get_state(session_id)
-        return {"success": True, "status": reason, "control": get_control(session_id), "data": state}
+        try:
+            await record_frame_capture_async(body.frame, session_id, request.url.scheme)
+        except Exception as e:
+            r.set_error(stage="capture", type_=type(e).__name__, detail=str(e))
+            logger.exception("frame_capture failed (ingest-frame)")
 
-    try:
+        allowed, reason, revision = begin_ocr_job(session_id)
+        if not allowed:
+            r.set_decision("blocked")
+            state = get_state(session_id)
+            return {"success": True, "status": reason, "control": get_control(session_id), "data": state}
 
-        settings = get_settings()
-        use_merge = getattr(settings, "use_merge_state", False)
+        r.set_decision("processed")
+        try:
+            settings = get_settings()
+            use_merge = getattr(settings, "use_merge_state", False)
 
-        async with _get_global_ocr_lock():
-            if use_merge:
-                previous = get_state(session_id)
-                previous_json = json.dumps(previous, ensure_ascii=False)
-                extraction = await asyncio.to_thread(
-                    extract_prescription_phase2, base64_pdf, previous_json
-                )
-                state = set_state_phase2(session_id, extraction)
-            else:
-                extraction = await asyncio.to_thread(extract_prescription_phase1, base64_pdf)
-                state = set_state_phase1(session_id, extraction)
-        if not should_apply_ocr_result(session_id, revision):
-            return {"success": True, "status": "cancelled", "control": get_control(session_id), "data": get_state(session_id)}
-        _broadcast_state(session_id, state)
-        return {"success": True, "status": "processed", "data": state, "control": get_control(session_id)}
-    except Exception as e:
-        logger.exception("OCR failed")
-        return {"success": False, "status": "error", "message": str(e), "data": get_state(session_id), "control": get_control(session_id)}
+            r.mark_ocr_attempted()
+            async with _get_global_ocr_lock():
+                if use_merge:
+                    previous = get_state(session_id)
+                    previous_json = json.dumps(previous, ensure_ascii=False)
+                    extraction = await asyncio.to_thread(
+                        extract_prescription_phase2, base64_pdf, previous_json
+                    )
+                    state = set_state_phase2(session_id, extraction)
+                else:
+                    extraction = await asyncio.to_thread(extract_prescription_phase1, base64_pdf)
+                    state = set_state_phase1(session_id, extraction)
+            if not should_apply_ocr_result(session_id, revision):
+                r.mark_discarded_stale()
+                return {"success": True, "status": "cancelled", "control": get_control(session_id), "data": get_state(session_id)}
+            r.set_result(field_count=_count_populated(state), result_hash=_hash_extraction(extraction))
+            _broadcast_state(session_id, state)
+            return {"success": True, "status": "processed", "data": state, "control": get_control(session_id)}
+        except Exception as e:
+            r.set_error(stage="gemini", type_=_classify_gemini_error(e), detail=str(e))
+            logger.exception("OCR failed")
+            return {"success": False, "status": "error", "message": str(e), "data": get_state(session_id), "control": get_control(session_id)}
     finally:
-        finish_ocr_job(session_id, revision)
+        if revision is not None:
+            finish_ocr_job(session_id, revision)
+        _emit_req_log(r, raw_frame_b64=body.frame)
 
 
 @app.get("/state")
