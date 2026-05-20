@@ -168,3 +168,8 @@ backend/.env
 backend/captured_frames/
 frontend/node_modules/
 .env.local
+
+# Request-DB debug log (PHI sensitive; never commit)
+backend/logs/requests.db
+backend/logs/requests.db-*
+backend/logs/request_frames/

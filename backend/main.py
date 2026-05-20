@@ -277,10 +277,28 @@ def health():
 @app.post("/ocr/prescription/extract-from-url")
 async def extract_prescription_from_url(body: ImageUrlExtractRequest):
     """Delegates to prescription_url_extract (URL fetch → normalize → phase-1 OCR)."""
-    return await extract_prescription_from_image_url(
-        str(body.image_url),
-        get_ocr_lock=_get_global_ocr_lock,
-    )
+    r = ReqLog(source="http:/ocr/extract-from-url", payload_bytes=len(str(body.image_url)))
+    r.set_decision("processed")
+    r.mark_ocr_attempted()
+    try:
+        result = await extract_prescription_from_image_url(
+            str(body.image_url),
+            get_ocr_lock=_get_global_ocr_lock,
+        )
+        if isinstance(result, dict) and result.get("success") is False:
+            msg = str(result.get("message") or "")
+            r.set_error(stage="gemini", type_=_classify_gemini_error(Exception(msg)), detail=msg)
+        else:
+            r.set_result(
+                field_count=(1 if result.get("hospital_name") else 0) + len(result.get("tests") or []),
+                result_hash=_hash_extraction(result),
+            )
+        return result
+    except Exception as e:
+        r.set_error(stage="gemini", type_=_classify_gemini_error(e), detail=str(e))
+        raise
+    finally:
+        _emit_req_log(r)
 
 
 @app.post("/ingest-frame")
@@ -464,50 +482,69 @@ async def ws_live(ws: WebSocket):
             if not pdf_b64:
                 continue
 
+            r = ReqLog(
+                source="ws:structured_loop",
+                session_id=session_id,
+                page_id=current_page_id,
+                client_ip=(ws.client.host if ws.client else None),
+                payload_bytes=len(pdf_b64),
+            )
+            revision = None
             try:
                 img = pdf_b64_to_pil_for_hash(pdf_b64)
                 h = str(get_frame_hash_from_pil(img))
                 if h == last_structured_hash:
+                    r.set_decision("deduped")
                     continue
                 allowed, reason, revision = begin_ocr_job(session_id)
                 if not allowed:
+                    r.set_decision("blocked")
                     continue
-                try:
-                    async with _get_global_ocr_lock():
-                        previous = get_state(session_id)
-                        ai_prev = previous.get("AI") if isinstance(previous.get("AI"), dict) else {}
-                        is_empty = not any((ai_prev.get(f) or "").strip() for f in CONSULTATION_FIELDS)
-                        if is_empty:
-                            extraction = await asyncio.to_thread(
-                                extract_prescription_phase1, pdf_b64
-                            )
-                            structured_state = set_state_phase1(session_id, extraction)
-                        else:
-                            previous_json = json.dumps(previous, ensure_ascii=False)
-                            extraction = await asyncio.to_thread(
-                                extract_prescription_phase2, pdf_b64, previous_json
-                            )
-                            structured_state = set_state_phase2(session_id, extraction)
-                    if not should_apply_ocr_result(session_id, revision):
-                        continue
-                    last_structured_hash = h
-                    _broadcast_state(session_id, structured_state)
-                    await _send(
-                        {
-                            "type": "fields_update",
-                            "structured_state": structured_state,
-                            "control": get_control(session_id),
-                        }
-                    )
-                finally:
-                    finish_ocr_job(session_id, revision)
+                r.set_decision("processed")
+                r.mark_ocr_attempted()
+                async with _get_global_ocr_lock():
+                    previous = get_state(session_id)
+                    ai_prev = previous.get("AI") if isinstance(previous.get("AI"), dict) else {}
+                    is_empty = not any((ai_prev.get(f) or "").strip() for f in CONSULTATION_FIELDS)
+                    if is_empty:
+                        extraction = await asyncio.to_thread(
+                            extract_prescription_phase1, pdf_b64
+                        )
+                        structured_state = set_state_phase1(session_id, extraction)
+                    else:
+                        previous_json = json.dumps(previous, ensure_ascii=False)
+                        extraction = await asyncio.to_thread(
+                            extract_prescription_phase2, pdf_b64, previous_json
+                        )
+                        structured_state = set_state_phase2(session_id, extraction)
+                if not should_apply_ocr_result(session_id, revision):
+                    r.mark_discarded_stale()
+                    continue
+                r.set_result(field_count=_count_populated(structured_state),
+                             result_hash=_hash_extraction(extraction))
+                last_structured_hash = h
+                _broadcast_state(session_id, structured_state)
+                await _send(
+                    {
+                        "type": "fields_update",
+                        "structured_state": structured_state,
+                        "control": get_control(session_id),
+                    }
+                )
             except Exception as e:
+                r.set_error(stage="gemini", type_=_classify_gemini_error(e), detail=str(e))
                 logger.exception("Structured extraction failed")
                 await _send({"type": "error", "scope": "structured", "detail": str(e)})
+            finally:
+                if revision is not None:
+                    finish_ocr_job(session_id, revision)
+                _emit_req_log(r, raw_frame_b64=pdf_b64)
 
     structured_task = asyncio.create_task(_structured_loop())
 
-    async def _run_ocr_for_live(page_id: str, pdf_b64: str, revision: int) -> None:
+    async def _run_ocr_for_live(page_id: str, pdf_b64: str, revision: int,
+                                req_log: "ReqLog | None" = None,
+                                raw_frame_b64: "str | None" = None) -> None:
         try:
             async with _get_global_ocr_lock():
                 previous = get_state(session_id)
@@ -523,7 +560,12 @@ async def ws_live(ws: WebSocket):
                     )
                     structured_state = set_state_phase2(session_id, extraction)
             if not should_apply_ocr_result(session_id, revision):
+                if req_log is not None:
+                    req_log.mark_discarded_stale()
                 return
+            if req_log is not None:
+                req_log.set_result(field_count=_count_populated(structured_state),
+                                   result_hash=_hash_extraction(extraction))
             _broadcast_state(session_id, structured_state)
             await _send(
                 {
@@ -534,10 +576,14 @@ async def ws_live(ws: WebSocket):
                 }
             )
         except Exception as e:
+            if req_log is not None:
+                req_log.set_error(stage="gemini", type_=_classify_gemini_error(e), detail=str(e))
             logger.exception("Structured extraction failed")
             await _send({"type": "error", "scope": "structured", "detail": str(e)})
         finally:
             finish_ocr_job(session_id, revision)
+            if req_log is not None:
+                _emit_req_log(req_log, raw_frame_b64=raw_frame_b64)
 
     await _send(
         {
@@ -595,16 +641,28 @@ async def ws_live(ws: WebSocket):
                 await _send({"type": "error", "scope": "protocol", "detail": "missing_data_base64"})
                 continue
 
+            r = ReqLog(
+                source="ws:/ws/live:frame",
+                session_id=session_id,
+                page_id=page_id,
+                seq=seq if isinstance(seq, int) else None,
+                client_ip=(ws.client.host if ws.client else None),
+                payload_bytes=len(data_b64 or ""),
+            )
+
             try:
                 base64_pdf = normalize_frame_to_base64_pdf(data_b64)
             except Exception as e:
+                r.set_error(stage="normalize", type_=type(e).__name__, detail=str(e))
+                _emit_req_log(r, raw_frame_b64=data_b64)
                 await _send({"type": "error", "scope": "frame", "detail": f"invalid_frame: {e}"})
                 continue
 
             try:
                 ws_scheme = ws.scope.get("scheme") or "ws"
                 await record_frame_capture_async(data_b64, session_id, ws_scheme)
-            except Exception:
+            except Exception as e:
+                r.set_error(stage="capture", type_=type(e).__name__, detail=str(e))
                 logger.exception("frame_capture failed (websocket)")
 
             latest_pdf_by_page[page_id] = base64_pdf
@@ -616,18 +674,30 @@ async def ws_live(ws: WebSocket):
             # changes WHICH/WHEN frame is sent, never the bytes Gemini receives
             # for a given call -> accuracy-neutral. Hash render is off-loop.
             frame_hash = await asyncio.to_thread(frame_hash_from_pdf_b64, base64_pdf)
-            if should_ocr_on_settle(
+            settled = should_ocr_on_settle(
                 meta_session_id,
                 frame_hash,
                 now=time.monotonic(),
                 threshold=settings.dhash_threshold,
                 stability=settings.stability_frames,
                 max_wait=settings.ocr_max_wait_seconds,
-            ):
+            )
+            if settled:
                 allowed, _reason, revision = begin_ocr_job(session_id)
                 if allowed:
                     triggered = True
-                    asyncio.create_task(_run_ocr_for_live(page_id, base64_pdf, revision))
+                    r.set_decision("processed")
+                    r.mark_ocr_attempted()
+                    asyncio.create_task(
+                        _run_ocr_for_live(page_id, base64_pdf, revision,
+                                          req_log=r, raw_frame_b64=data_b64)
+                    )
+                else:
+                    r.set_decision("blocked")
+                    _emit_req_log(r, raw_frame_b64=data_b64)
+            else:
+                r.set_decision("settle_skipped")
+                _emit_req_log(r)
             await _send(
                 {
                     "type": "frame_ack",
@@ -688,6 +758,14 @@ async def end_consultation(body: EndConsultationRequest):
     if not body.pages:
         return {"success": False, "message": "pages_required"}
     session_id = body.session_id
+    first_page_b64 = body.pages[0].data_base64 if body.pages else None
+    r = ReqLog(
+        source="http:/consultations/end",
+        session_id=session_id,
+        payload_bytes=sum(len(p.data_base64 or "") for p in body.pages),
+    )
+    r.set_decision("processed")
+    r.mark_ocr_attempted()
     try:
         async with _get_global_ocr_lock():
             for i, page in enumerate(body.pages):
@@ -708,11 +786,15 @@ async def end_consultation(body: EndConsultationRequest):
                     )
                     set_state_phase2(session_id, extraction)
         final_state = get_state(session_id)
+        r.set_result(field_count=_count_populated(final_state), result_hash=_hash_extraction(final_state))
         _broadcast_state(session_id, final_state)
         return {"success": True, "data": final_state}
     except Exception as e:
+        r.set_error(stage="gemini", type_=_classify_gemini_error(e), detail=str(e))
         logger.exception("End consultation extraction failed")
         return {"success": False, "message": str(e), "data": get_state(session_id)}
+    finally:
+        _emit_req_log(r, raw_frame_b64=first_page_b64)
 
 
 if __name__ == "__main__":
