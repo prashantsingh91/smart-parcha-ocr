@@ -217,6 +217,25 @@ def should_ocr_on_settle(
     return False
 
 
+def structured_perceptually_changed(
+    prev_hash: "imagehash.ImageHash | None",
+    curr_hash: "imagehash.ImageHash",
+    threshold: int,
+) -> bool:
+    """Decide whether the structured loop should OCR this frame.
+
+    Returns True (changed -> OCR) when there is no previous extraction to
+    compare against, or the current frame's dHash differs from the last-OCR'd
+    frame by MORE than `threshold`. This is the perceptual replacement for the
+    old exact SHA-256 dedup, which never matched on live camera frames (sensor
+    noise differs byte-for-byte every frame) and so re-OCR'd unchanged pages on
+    every timer tick.
+    """
+    if prev_hash is None:
+        return True
+    return (prev_hash - curr_hash) > threshold
+
+
 def get_session_metadata(session_id: str) -> dict[str, Any]:
     return _sessions.get(session_id, {"last_hashes": [], "changed_count": 0})
 

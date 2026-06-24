@@ -24,7 +24,7 @@ _LOG_BODY_MAX_CHARS = 16000
 from fastapi import FastAPI, Request
 from fastapi import WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 from starlette.responses import Response
@@ -40,9 +40,11 @@ from ingest import (
     reset_http_ingest_metadata,
     reset_session_metadata,
     reset_settle_state,
+    reset_ws_ingest_metadata,
     should_ocr_on_settle,
     should_process_http_ingest,
     should_trigger_ocr,
+    structured_perceptually_changed,
 )
 from ocr import extract_prescription_phase1, extract_prescription_phase2
 from state import (
@@ -74,15 +76,18 @@ from reqlog_lifespan import get_store, start_request_logging, stop_request_loggi
 # SSE subscribers: session_id -> queue
 _sse_queues: dict[str, asyncio.Queue] = {}
 
-# One Gemini OCR at a time process-wide; extra requests wait (FIFO) instead of running in parallel.
-_global_ocr_lock: asyncio.Lock | None = None
+# Bound concurrent Gemini OCR calls process-wide. This was a single asyncio.Lock that
+# serialized ALL OCR; combined with a timeout-less Gemini call, one hung call held the
+# lock forever and froze every session. A semaphore lets `ocr_max_concurrency` calls run
+# in parallel, so one slow/stuck call (which now also times out) can't block other visits.
+_ocr_semaphore: asyncio.Semaphore | None = None
 
 
-def _get_global_ocr_lock() -> asyncio.Lock:
-    global _global_ocr_lock
-    if _global_ocr_lock is None:
-        _global_ocr_lock = asyncio.Lock()
-    return _global_ocr_lock
+def _get_ocr_semaphore() -> asyncio.Semaphore:
+    global _ocr_semaphore
+    if _ocr_semaphore is None:
+        _ocr_semaphore = asyncio.Semaphore(get_settings().ocr_max_concurrency)
+    return _ocr_semaphore
 
 
 def _broadcast_state(session_id: str, state: dict[str, Any]) -> None:
@@ -283,12 +288,16 @@ async def extract_prescription_from_url(body: ImageUrlExtractRequest):
     try:
         result = await extract_prescription_from_image_url(
             str(body.image_url),
-            get_ocr_lock=_get_global_ocr_lock,
+            get_ocr_lock=_get_ocr_semaphore,
         )
         if isinstance(result, dict) and result.get("success") is False:
+            # The helper returns {success: False, message: ...} on any failure
+            # (fetch/decode/normalize/gemini). We can't tell which stage without
+            # parsing the message; settle for stage='gemini' as the catch-all.
             msg = str(result.get("message") or "")
             r.set_error(stage="gemini", type_=_classify_gemini_error(Exception(msg)), detail=msg)
         else:
+            # Success path: result has hospital_name + tests list
             r.set_result(
                 field_count=(1 if result.get("hospital_name") else 0) + len(result.get("tests") or []),
                 result_hash=_hash_extraction(result),
@@ -298,16 +307,56 @@ async def extract_prescription_from_url(body: ImageUrlExtractRequest):
         r.set_error(stage="gemini", type_=_classify_gemini_error(e), detail=str(e))
         raise
     finally:
-        _emit_req_log(r)
+        _emit_req_log(r)  # frame bytes not available here (helper fetches internally)
+
+
+async def _run_http_ocr(session_id, base64_pdf, revision, r, raw_frame_b64, use_merge):
+    """Run one OCR job under the global lock, apply state, finalize the job, and
+    emit the request log. Owns finish_ocr_job + reqlog emission for this job, so
+    it is safe to await inline (sync mode) or run as a background task (nowait)."""
+    try:
+        r.mark_ocr_attempted()
+        async with _get_ocr_semaphore():
+            if use_merge:
+                previous = get_state(session_id)
+                previous_json = json.dumps(previous, ensure_ascii=False)
+                extraction = await asyncio.to_thread(
+                    extract_prescription_phase2, base64_pdf, previous_json
+                )
+                state = set_state_phase2(session_id, extraction)
+            else:
+                extraction = await asyncio.to_thread(extract_prescription_phase1, base64_pdf)
+                state = set_state_phase1(session_id, extraction)
+        if not should_apply_ocr_result(session_id, revision):
+            r.mark_discarded_stale()
+            return {"success": True, "status": "cancelled", "control": get_control(session_id), "data": get_state(session_id)}
+        r.set_result(field_count=_count_populated(state), result_hash=_hash_extraction(extraction))
+        _broadcast_state(session_id, state)
+        return {"success": True, "status": "processed", "data": state, "control": get_control(session_id)}
+    except Exception as e:
+        r.set_error(stage="gemini", type_=_classify_gemini_error(e), detail=str(e))
+        logger.exception("OCR failed")
+        return {"success": False, "status": "error", "message": str(e), "data": get_state(session_id), "control": get_control(session_id)}
+    finally:
+        finish_ocr_job(session_id, revision)
+        _emit_req_log(r, raw_frame_b64=raw_frame_b64)
 
 
 @app.post("/ingest-frame")
-async def ingest_frame(request: Request, body: IngestFrameRequest, force: int = 0):
+async def ingest_frame(request: Request, body: IngestFrameRequest, force: int = 0, nowait: int = 0):
     """
-    Accept a canvas frame. Without force=1, HTTP clients skip OCR when the raw
-    frame base64 matches both of the last two submissions (SHA-256). force=1
-    bypasses that check entirely. Dedup runs BEFORE normalization to avoid
-    wasted CPU on duplicate frames.
+    Accept a canvas frame and run OCR.
+
+    Default (nowait=0): SYNCHRONOUS — waits for OCR and returns the extracted
+    fields in `data` (legacy behavior used by the in-browser frontend).
+
+    nowait=1: DECOUPLED — kicks OCR off in the background and returns 202
+    'processing' immediately. The caller reads the result from GET /state/json
+    (poll) or GET /state (SSE). Use this for the gateway so it never blocks on
+    Gemini and never hits an upstream timeout (the 500).
+
+    Without force=1, frames whose raw base64 matches both of the last two
+    submissions are skipped (SHA-256 dedup before normalization).
     """
     session_id = body.session_id
     r = ReqLog(
@@ -316,68 +365,53 @@ async def ingest_frame(request: Request, body: IngestFrameRequest, force: int = 
         client_ip=request.client.host if request.client else None,
         payload_bytes=len(body.frame or ""),
     )
-    revision = None
-    try:
-        # --- Early dedup on raw base64 (before expensive normalization) ---
-        if not force and not should_process_http_ingest(session_id, body.frame):
-            r.set_decision("deduped")
-            return {
-                "success": True,
-                "status": "skipped",
-                "reason": "unchanged_vs_previous_two",
-                "control": get_control(session_id),
-                "data": get_state(session_id),
-            }
 
-        try:
-            base64_pdf = normalize_frame_to_base64_pdf(body.frame)
-        except Exception as e:
-            r.set_error(stage="normalize", type_=type(e).__name__, detail=str(e))
-            return {"success": False, "message": f"invalid_frame: {e}", "data": get_state(session_id), "control": get_control(session_id)}
-
-        try:
-            await record_frame_capture_async(body.frame, session_id, request.url.scheme)
-        except Exception as e:
-            r.set_error(stage="capture", type_=type(e).__name__, detail=str(e))
-            logger.exception("frame_capture failed (ingest-frame)")
-
-        allowed, reason, revision = begin_ocr_job(session_id)
-        if not allowed:
-            r.set_decision("blocked")
-            state = get_state(session_id)
-            return {"success": True, "status": reason, "control": get_control(session_id), "data": state}
-
-        r.set_decision("processed")
-        try:
-            settings = get_settings()
-            use_merge = getattr(settings, "use_merge_state", False)
-
-            r.mark_ocr_attempted()
-            async with _get_global_ocr_lock():
-                if use_merge:
-                    previous = get_state(session_id)
-                    previous_json = json.dumps(previous, ensure_ascii=False)
-                    extraction = await asyncio.to_thread(
-                        extract_prescription_phase2, base64_pdf, previous_json
-                    )
-                    state = set_state_phase2(session_id, extraction)
-                else:
-                    extraction = await asyncio.to_thread(extract_prescription_phase1, base64_pdf)
-                    state = set_state_phase1(session_id, extraction)
-            if not should_apply_ocr_result(session_id, revision):
-                r.mark_discarded_stale()
-                return {"success": True, "status": "cancelled", "control": get_control(session_id), "data": get_state(session_id)}
-            r.set_result(field_count=_count_populated(state), result_hash=_hash_extraction(extraction))
-            _broadcast_state(session_id, state)
-            return {"success": True, "status": "processed", "data": state, "control": get_control(session_id)}
-        except Exception as e:
-            r.set_error(stage="gemini", type_=_classify_gemini_error(e), detail=str(e))
-            logger.exception("OCR failed")
-            return {"success": False, "status": "error", "message": str(e), "data": get_state(session_id), "control": get_control(session_id)}
-    finally:
-        if revision is not None:
-            finish_ocr_job(session_id, revision)
+    # --- Early dedup on raw base64 (before expensive normalization) ---
+    if not force and not should_process_http_ingest(session_id, body.frame):
+        r.set_decision("deduped")
         _emit_req_log(r, raw_frame_b64=body.frame)
+        return {
+            "success": True, "status": "skipped", "reason": "unchanged_vs_previous_two",
+            "control": get_control(session_id), "data": get_state(session_id),
+        }
+
+    try:
+        base64_pdf = normalize_frame_to_base64_pdf(body.frame)
+    except Exception as e:
+        r.set_error(stage="normalize", type_=type(e).__name__, detail=str(e))
+        _emit_req_log(r, raw_frame_b64=body.frame)
+        return {"success": False, "message": f"invalid_frame: {e}", "data": get_state(session_id), "control": get_control(session_id)}
+
+    try:
+        await record_frame_capture_async(body.frame, session_id, request.url.scheme)
+    except Exception as e:
+        r.set_error(stage="capture", type_=type(e).__name__, detail=str(e))
+        logger.exception("frame_capture failed (ingest-frame)")
+
+    allowed, reason, revision = begin_ocr_job(session_id)
+    if not allowed:
+        # Job already running. Do NOT call finish_ocr_job here — doing so would
+        # release the in-flight job's single-flight gate and let frames queue up
+        # behind the global OCR lock (the latency/queueing bug).
+        r.set_decision("blocked")
+        _emit_req_log(r, raw_frame_b64=body.frame)
+        return {"success": True, "status": reason, "control": get_control(session_id), "data": get_state(session_id)}
+
+    r.set_decision("processed")
+    use_merge = getattr(get_settings(), "use_merge_state", False)
+
+    if nowait:
+        # Decoupled: run OCR in the background and return immediately. The spawned
+        # task owns finish_ocr_job + reqlog emission via _run_http_ocr's finally.
+        asyncio.create_task(_run_http_ocr(session_id, base64_pdf, revision, r, body.frame, use_merge))
+        return JSONResponse(
+            status_code=202,
+            content={"success": True, "status": "processing", "session_id": session_id,
+                     "control": get_control(session_id)},
+        )
+
+    # Synchronous (legacy): run inline and return the extracted fields.
+    return await _run_http_ocr(session_id, base64_pdf, revision, r, body.frame, use_merge)
 
 
 @app.get("/state")
@@ -460,7 +494,7 @@ async def ws_live(ws: WebSocket):
 
     current_page_id = "1"
     latest_pdf_by_page: dict[str, str] = {}
-    last_structured_hash: str | None = None
+    last_structured_dhash = None  # dHash of the last frame the loop actually OCR'd
     stop_event = asyncio.Event()
 
     async def _send(payload: dict[str, Any]) -> None:
@@ -470,7 +504,7 @@ async def ws_live(ws: WebSocket):
             stop_event.set()
 
     async def _structured_loop() -> None:
-        nonlocal last_structured_hash
+        nonlocal last_structured_dhash
         while not stop_event.is_set():
             try:
                 await asyncio.wait_for(stop_event.wait(), timeout=max(1, interval_s))
@@ -491,9 +525,15 @@ async def ws_live(ws: WebSocket):
             )
             revision = None
             try:
-                img = pdf_b64_to_pil_for_hash(pdf_b64)
-                h = str(get_frame_hash_from_pil(img))
-                if h == last_structured_hash:
+                # Perceptual (dHash) dedup: skip OCR unless the page has
+                # meaningfully changed since the last extraction. A SHA-256 of
+                # the raw bytes never matched on live camera frames (sensor
+                # noise differs every frame), so the loop re-OCR'd unchanged
+                # pages on every tick. Hash render is off the event loop.
+                curr_dhash = await asyncio.to_thread(frame_hash_from_pdf_b64, pdf_b64)
+                if not structured_perceptually_changed(
+                    last_structured_dhash, curr_dhash, settings.dhash_threshold
+                ):
                     r.set_decision("deduped")
                     continue
                 allowed, reason, revision = begin_ocr_job(session_id)
@@ -502,7 +542,7 @@ async def ws_live(ws: WebSocket):
                     continue
                 r.set_decision("processed")
                 r.mark_ocr_attempted()
-                async with _get_global_ocr_lock():
+                async with _get_ocr_semaphore():
                     previous = get_state(session_id)
                     ai_prev = previous.get("AI") if isinstance(previous.get("AI"), dict) else {}
                     is_empty = not any((ai_prev.get(f) or "").strip() for f in CONSULTATION_FIELDS)
@@ -522,7 +562,7 @@ async def ws_live(ws: WebSocket):
                     continue
                 r.set_result(field_count=_count_populated(structured_state),
                              result_hash=_hash_extraction(extraction))
-                last_structured_hash = h
+                last_structured_dhash = curr_dhash
                 _broadcast_state(session_id, structured_state)
                 await _send(
                     {
@@ -546,7 +586,7 @@ async def ws_live(ws: WebSocket):
                                 req_log: "ReqLog | None" = None,
                                 raw_frame_b64: "str | None" = None) -> None:
         try:
-            async with _get_global_ocr_lock():
+            async with _get_ocr_semaphore():
                 previous = get_state(session_id)
                 ai_prev = previous.get("AI") if isinstance(previous.get("AI"), dict) else {}
                 is_empty = not any((ai_prev.get(f) or "").strip() for f in CONSULTATION_FIELDS)
@@ -615,12 +655,14 @@ async def ws_live(ws: WebSocket):
                 clear_session_state(session_id)
                 reset_session_metadata(session_id)
                 reset_http_ingest_metadata(session_id)
+                reset_ws_ingest_metadata(session_id)
                 reset_settle_state(session_id)
                 for pid in list(latest_pdf_by_page.keys()):
                     reset_session_metadata(f"{session_id}:{pid}")
+                    reset_ws_ingest_metadata(f"{session_id}:{pid}")
                     reset_settle_state(f"{session_id}:{pid}")
                 latest_pdf_by_page.clear()
-                last_structured_hash = None
+                last_structured_dhash = None
                 await _send(
                     {
                         "type": "cleared",
@@ -688,6 +730,7 @@ async def ws_live(ws: WebSocket):
                     triggered = True
                     r.set_decision("processed")
                     r.mark_ocr_attempted()
+                    # Async task owns the ReqLog from here; it finalizes + emits.
                     asyncio.create_task(
                         _run_ocr_for_live(page_id, base64_pdf, revision,
                                           req_log=r, raw_frame_b64=data_b64)
@@ -697,7 +740,7 @@ async def ws_live(ws: WebSocket):
                     _emit_req_log(r, raw_frame_b64=data_b64)
             else:
                 r.set_decision("settle_skipped")
-                _emit_req_log(r)
+                _emit_req_log(r)  # not anomalous -> no frame saved
             await _send(
                 {
                     "type": "frame_ack",
@@ -758,6 +801,7 @@ async def end_consultation(body: EndConsultationRequest):
     if not body.pages:
         return {"success": False, "message": "pages_required"}
     session_id = body.session_id
+    # One ReqLog covers the whole multi-page call (it's a single user-facing request).
     first_page_b64 = body.pages[0].data_base64 if body.pages else None
     r = ReqLog(
         source="http:/consultations/end",
@@ -767,7 +811,7 @@ async def end_consultation(body: EndConsultationRequest):
     r.set_decision("processed")
     r.mark_ocr_attempted()
     try:
-        async with _get_global_ocr_lock():
+        async with _get_ocr_semaphore():
             for i, page in enumerate(body.pages):
                 base64_pdf = normalize_frame_to_base64_pdf(page.data_base64)
                 previous = get_state(session_id)

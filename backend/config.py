@@ -19,6 +19,11 @@ class Settings(BaseSettings):
     # C settle-gate: max seconds a continuously-writing page may go without an
     # OCR before one is forced for liveness. Only the per-frame WS path uses it.
     ocr_max_wait_seconds: float = 8.0
+    # OCR concurrency + per-call Gemini timeout. A single global lock used to serialize
+    # ALL OCR; one hung (timeout-less) Gemini call then froze every session. Now: a bounded
+    # semaphore + per-call timeout so a stuck call consumes one slot and self-releases.
+    gemini_timeout_seconds: float = 45.0  # abort a single Gemini call after this many seconds
+    ocr_max_concurrency: int = 3          # max parallel Gemini calls across visits
     # Request DB-logging workflow (spec 2026-05-20). Off-path debug store; never affects requests.
     request_log_enabled: bool = True
     request_log_db_path: str = "logs/requests.db"
@@ -26,6 +31,7 @@ class Settings(BaseSettings):
     request_log_retention_days: int = 14
     request_frame_retention_days: int = 7
     request_log_queue_max: int = 10000
+    preprocess_pdf_enabled: bool = True  # Toggle CLAHE preprocessing before OCR
     # When True, batch-match visitpad medicine + test names with Gemini (falls back to CSV fuzzy on failure).
     gemini_catalog_match_enabled: bool = False
 
