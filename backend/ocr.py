@@ -9,6 +9,8 @@ from typing import Any
 import cv2
 import numpy as np
 import google.generativeai as genai
+from google.api_core.exceptions import DeadlineExceeded
+from google.generativeai.types import RequestOptions
 from PIL import Image
 
 from config import get_settings
@@ -53,9 +55,17 @@ visitpad (structured) formatting:
   - If other fields are not present on the page, keep them as empty defaults ("", 0).
   - Do NOT drop a row just because some secondary fields are missing.
 - Do not invent IDs. Use plain text strings for medicine/test refs if ID is unknown.
-- Enum fields: if you can infer an enum value, use one of the exact allowed strings from the ALLOWED VALUES section below; otherwise use "" (empty string).
+- Enum fields (excluding immunizations vaccine/manufacturer — see Immunizations section below): if you can infer an enum value, use one of the exact allowed strings from the ALLOWED VALUES section below; otherwise use "" (empty string).
 - Medicine names: match the closest entry from the medicine reference list in the ALLOWED VALUES section. Use the exact spelling from the list.
 - Test names: match the closest entry from the test reference list in the ALLOWED VALUES section. Use the exact spelling from the list.
+"""
+
+_IMMUNIZATION_GUIDANCE = """
+Immunizations (free text; no fixed vaccine/manufacturer vocabulary lists):
+- Vaccines and manufacturers may be from any country. Follow only what is visible on the slip or clearly inferable from it—do not assume a region or prefer domestic vs imported brands when the document is ambiguous.
+- immunizations[].vaccineName: concise vaccine or programme name (e.g. COVID-19, Hepatitis B, MMR). Transcribe from the image; fix obvious handwriting/OCR spelling mistakes when confident. Leave "" only if illegible or absent.
+- immunizations[].manufacturer: company or brand as printed or handwritten from any country. Put trade-only labels here when that is all that appears (e.g. "Moderna Vaccine" → manufacturer "Moderna", vaccineName "COVID-19" or "" if type not stated). Do not use the literal word "Other" as a manufacturer placeholder—use "" if unknown, otherwise the actual name you infer from the slip.
+- Preserve dates and lot numbers faithfully; normalize dates to ISO YYYY-MM-DD when you can read them reliably (including DD-MM-YYYY slips).
 """
 
 _VISITPAD_SCHEMA = """
@@ -106,7 +116,6 @@ Enum guidance (use these exact strings when applicable; else use ""):
 - womensHealth.menopause: Not Applicable | Perimenopause | Postmenopause
 - womensHealth.pregnancyStatus: No Pregnancy | Currently Pregnant | Pregnancy with Live Birth's | Pregnancy with Miscarriage | Pregnancy with Abortion | Pregnancy with Stillbirth | Other
 - physicalActivity.exerciseType items: Walking | Jogging | Running | Cycling | Yoga | Gym/Weight Training | Swimming | Stretching Exercise
-- immunizations.vaccineName / immunizations.manufacturer: use the UI enums when possible; else use "Other" or "".
 """
 
 
@@ -212,12 +221,16 @@ def _call_gemini(model_name: str, pdf_bytes: bytes, prompt: str, api_key: str) -
         {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"},
     ]
     model = genai.GenerativeModel(model_name)
+    # Per-call timeout: without this, a stalled connection hangs the call forever and,
+    # because OCR runs inside the OCR concurrency gate, would block other sessions.
+    timeout_s = get_settings().gemini_timeout_seconds
     response = model.generate_content(
         [
             {"inline_data": {"mime_type": "application/pdf", "data": pdf_bytes}},
             prompt,
         ],
         safety_settings=safety_off,
+        request_options=RequestOptions(timeout=timeout_s),
     )
     if not response.candidates:
         msg = "No response from Gemini (empty candidates)."
@@ -241,7 +254,7 @@ def extract_prescription_phase1(base64_pdf: str) -> dict[str, Any]:
     """
     settings = get_settings()
     pdf_bytes = base64.b64decode(base64_pdf)
-    processed_pdf = preprocess_pdf(pdf_bytes)
+    processed_pdf = preprocess_pdf(pdf_bytes) if settings.preprocess_pdf_enabled else pdf_bytes
 
     constraints = build_prompt_constraints()
 
@@ -261,6 +274,7 @@ Rules:
 
 visitpad schema reference:
 """ + _VISITPAD_SCHEMA + """
+""" + _IMMUNIZATION_GUIDANCE + """
 """ + _VISITPAD_ENUMS + """
 
 """ + constraints + """
@@ -279,6 +293,12 @@ Output JSON shape:
             text = _call_gemini(model_name, processed_pdf, prompt, settings.gemini_api_key)
             if text:
                 return _parse_json_response(text)
+        except DeadlineExceeded as e:
+            # A timeout signals systemic slowness/hang. Don't try the remaining
+            # fallback models — that would stack N x the timeout and keep the OCR
+            # slot held. Fail fast so the slot is released and the gate recovers.
+            logger.warning("Gemini %s timed out (%.0fs) — aborting fallback chain", model_name, settings.gemini_timeout_seconds)
+            raise
         except Exception as e:
             last_error = e
             logger.warning("Gemini %s failed: %s", model_name, e)
@@ -537,38 +557,6 @@ _ENUM_EXERCISE = [
     "Swimming",
     "Stretching Exercise",
 ]
-_ENUM_VACCINE_NAME = [
-    "BCG",
-    "Hepatitis B",
-    "DPT (Diphtheria, Pertussis, Tetanus)",
-    "Polio (OPV/IPV)",
-    "Hib (Haemophilus influenzae type b)",
-    "PCV (Pneumococcal Conjugate Vaccine)",
-    "Rotavirus",
-    "MMR (Measles, Mumps, Rubella)",
-    "Varicella (Chickenpox)",
-    "Hepatitis A",
-    "Typhoid",
-    "Japanese Encephalitis",
-    "Meningococcal",
-    "HPV (Human Papillomavirus)",
-    "Influenza",
-    "COVID-19",
-    "Other",
-]
-_ENUM_MANUFACTURER = [
-    "Serum Institute of India",
-    "Bharat Biotech",
-    "Indian Immunologicals",
-    "Biological E",
-    "Haffkine Bio-Pharmaceutical",
-    "Panacea Biotec",
-    "Shantha Biotechnics",
-    "GSK",
-    "Sanofi Pasteur",
-    "Pfizer",
-    "Other",
-]
 
 
 def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
@@ -768,8 +756,8 @@ def _clean_visitpad_into_template(visitpad: Any) -> dict[str, Any]:
         for r in imm_clean:
             out_rows.append(
                 {
-                    "vaccineName": _norm_enum(r.get("vaccineName"), _ENUM_VACCINE_NAME) or _norm_str(r.get("vaccineName")),
-                    "manufacturer": _norm_enum(r.get("manufacturer"), _ENUM_MANUFACTURER) or _norm_str(r.get("manufacturer")),
+                    "vaccineName": _norm_str(r.get("vaccineName")),
+                    "manufacturer": _norm_str(r.get("manufacturer")),
                     "lotNumber": _norm_str(r.get("lotNumber")),
                     "notes": _norm_str(r.get("notes")),
                     "dateOfDose": _norm_str(r.get("dateOfDose")),
@@ -811,7 +799,7 @@ def extract_prescription_phase2(base64_pdf: str, previous_state_json: str) -> di
     """
     settings = get_settings()
     pdf_bytes = base64.b64decode(base64_pdf)
-    processed_pdf = preprocess_pdf(pdf_bytes)
+    processed_pdf = preprocess_pdf(pdf_bytes) if settings.preprocess_pdf_enabled else pdf_bytes
 
     constraints = build_prompt_constraints()
 
@@ -832,6 +820,7 @@ Rules:
 
 visitpad schema reference:
 {_VISITPAD_SCHEMA}
+{_IMMUNIZATION_GUIDANCE}
 {_VISITPAD_ENUMS}
 
 {constraints}
@@ -853,6 +842,12 @@ Output JSON shape:
             text = _call_gemini(model_name, processed_pdf, prompt, settings.gemini_api_key)
             if text:
                 return _parse_json_response(text)
+        except DeadlineExceeded as e:
+            # A timeout signals systemic slowness/hang. Don't try the remaining
+            # fallback models — that would stack N x the timeout and keep the OCR
+            # slot held. Fail fast so the slot is released and the gate recovers.
+            logger.warning("Gemini %s timed out (%.0fs) — aborting fallback chain", model_name, settings.gemini_timeout_seconds)
+            raise
         except Exception as e:
             last_error = e
             logger.warning("Gemini %s failed: %s", model_name, e)

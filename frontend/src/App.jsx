@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import Canvas from './Canvas'
 import ExtractedFieldsPanel from './ExtractedFieldsPanel'
-import { clearSession, connectLiveWs, endConsultation, fetchControl, resumeOcr, stopOcr } from './api'
+import { clearSession, endConsultation, fetchControl, fetchState, ingestFrame, resumeOcr, stopOcr } from './api'
 import { imageBase64ToPdfBase64 } from './pdfUtils'
 
 const SESSION_ID = 'rxlens-session-1'
@@ -16,35 +16,16 @@ export default function App() {
   const [copyStatus, setCopyStatus] = useState(null)
   const [manualCopyText, setManualCopyText] = useState(null)
   const [hasLastImage, setHasLastImage] = useState(false)
-  const seqRef = useRef(0)
-  const wsClientRef = useRef(null)
   const canvasRef = useRef(null)
   const manualCopyRef = useRef(null)
   const lastImageBase64Ref = useRef(null)
 
   useEffect(() => {
+    // HTTP mode: load the initial control + extracted state once. Frames are
+    // submitted via POST /ingest-frame (see onFrame); each response carries the
+    // updated fields, so no WebSocket/SSE connection is needed.
     fetchControl(SESSION_ID).then(setControl).catch(() => {})
-    const client = connectLiveWs(SESSION_ID, {
-      onInit: (msg) => {
-        setStructuredState(msg.structured_state ?? null)
-        setStatus('Watching')
-      },
-      onFields: (msg) => {
-        setStructuredState(msg.structured_state ?? null)
-      },
-      onSkipped: (msg) => {
-        setStatus(msg.control?.processing ? 'Processing' : 'Watching')
-      },
-      onError: (msg) => {
-        setStatus('Error')
-        setError(msg.detail || 'OCR failed')
-      },
-    })
-    wsClientRef.current = client
-    return () => {
-      client?.close?.()
-      wsClientRef.current = null
-    }
+    fetchState(SESSION_ID).then((res) => setStructuredState(res?.data ?? null)).catch(() => {})
   }, [])
 
   async function copyToClipboard(text) {
@@ -141,7 +122,7 @@ export default function App() {
       setError('No image base64 available yet — draw something first.')
       return
     }
-    const text = buildIngestCurl(b64, { force: true })
+    const text = buildIngestCurl(b64, { force: false })
     console.log('[Copy curl] Step 2: buildIngestCurl() generated', text.slice(0, 200), '...')
     let ok = await copyToClipboard(text)
     console.log('[Copy curl] Step 3: copyToClipboard() returned', ok)
@@ -191,7 +172,6 @@ export default function App() {
     setStatus(result.control.ocr_enabled ? 'Watching' : 'Stopped')
     setClearTick((x) => x + 1)
     setStructuredState(null)
-    wsClientRef.current?.clear?.()
     setLastImageBase64(null)
     setCopyStatus(null)
     setManualCopyText(null)
@@ -214,7 +194,6 @@ export default function App() {
       if (result?.success) {
         setStructuredState(result.data ?? null)
         setStatus('Ended')
-        wsClientRef.current?.close?.()
       } else {
         setError(result?.message || 'End consultation failed')
         setStatus('Error')
@@ -228,20 +207,27 @@ export default function App() {
   const onFrame = useMemo(() => {
     return (base64Png) => {
       setLastImageBase64(base64Png)
-      imageBase64ToPdfBase64(base64Png).then((pdfBase64) => {
-        seqRef.current += 1
-        wsClientRef.current?.sendFrame?.({
-          pageId,
-          seq: seqRef.current,
-          mime: 'application/pdf',
-          dataBase64: pdfBase64,
+      // HTTP submit: POST the frame; the response carries the updated fields.
+      // Returning the promise lets Canvas's in-flight guard throttle to one OCR
+      // at a time (no overlapping requests).
+      return ingestFrame(SESSION_ID, base64Png)
+        .then((result) => {
+          if (result?.success === false || result?.status === 'error') {
+            setStatus('Error')
+            setError(result?.message || 'OCR failed')
+            return
+          }
+          if (result?.data) setStructuredState(result.data)
+          if (result?.control) setControl(result.control)
+          setStatus('Watching')
+          setError(null)
         })
-      }).catch((err) => {
-        setError('PDF conversion failed')
-        setStatus('Error')
-      })
+        .catch((err) => {
+          setStatus('Error')
+          setError(err?.message || 'Backend unreachable — is the server running on port 8010?')
+        })
     }
-  }, [pageId])
+  }, [])
 
   return (
     <>

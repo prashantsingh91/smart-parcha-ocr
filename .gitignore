@@ -168,3 +168,11 @@ backend/.env
 backend/captured_frames/
 frontend/node_modules/
 .env.local
+
+# Request-DB debug log (PHI sensitive; never commit)
+backend/logs/requests.db
+backend/logs/requests.db-*
+backend/logs/request_frames/
+
+# Local backup files (e.g. *.pre_gemini_catalog_match.bak)
+*.bak

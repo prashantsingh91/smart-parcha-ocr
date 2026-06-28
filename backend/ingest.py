@@ -95,6 +95,11 @@ def get_frame_hash_from_pil(img: Image.Image) -> imagehash.ImageHash:
     return imagehash.dhash(img.convert("L"))
 
 
+def frame_hash_from_pdf_b64(base64_pdf: str) -> imagehash.ImageHash:
+    """Perceptual (dHash) of a normalized base64 PDF's first page, for the settle gate."""
+    return get_frame_hash_from_pil(pdf_b64_to_pil_for_hash(base64_pdf))
+
+
 def should_trigger_ocr(session_id: str, base64_png: str) -> bool:
     """
     Returns True if we should run OCR on this frame:
@@ -142,6 +147,95 @@ def should_trigger_ocr(session_id: str, base64_png: str) -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# C: stability/settle debounce gate.
+#
+# Decides WHEN to OCR a live frame. OCR fires only once the page has
+# perceptually settled (dHash unchanged for `stability` consecutive frames
+# after a real change), with a `max_wait` liveness force so a doctor who never
+# pauses still gets periodic updates. This changes which/when frame is sent,
+# never the bytes Gemini receives for a given call -> accuracy-neutral.
+# ---------------------------------------------------------------------------
+
+_settle_state: dict[str, dict[str, Any]] = {}
+
+
+def reset_settle_state(session_id: str) -> None:
+    _settle_state.pop(session_id, None)
+
+
+def should_ocr_on_settle(
+    session_id: str,
+    frame_hash: imagehash.ImageHash,
+    *,
+    now: float,
+    threshold: int,
+    stability: int,
+    max_wait: float,
+) -> bool:
+    """Return True iff this frame should be OCR'd.
+
+    `frame_hash` is the perceptual (dHash) hash of the current frame. `now` is a
+    monotonic-ish timestamp (seconds). The gate is a pure decision over
+    per-session state; the caller computes the hash so this stays unit-testable.
+    """
+    st = _settle_state.get(session_id)
+    if st is None:
+        # First frame: establish baseline, start the liveness clock, never fire.
+        _settle_state[session_id] = {
+            "prev_hash": frame_hash,
+            "stable": 0,
+            "last_trigger": now,
+            "dirty": False,
+        }
+        return False
+
+    dist = frame_hash - st["prev_hash"]
+    st["prev_hash"] = frame_hash
+
+    if dist > threshold:
+        # Page is still changing (doctor writing): not settled.
+        st["stable"] = 0
+        st["dirty"] = True
+    elif st["dirty"]:
+        # Unchanged vs previous frame, and there is unsent change to capture.
+        st["stable"] += 1
+        if st["stable"] >= stability:
+            st["stable"] = 0
+            st["dirty"] = False
+            st["last_trigger"] = now
+            return True
+
+    # Liveness: continuous writing would never settle; force after max_wait,
+    # but only if there is actually new content since the last OCR.
+    if st["dirty"] and (now - st["last_trigger"]) >= max_wait:
+        st["stable"] = 0
+        st["dirty"] = False
+        st["last_trigger"] = now
+        return True
+
+    return False
+
+
+def structured_perceptually_changed(
+    prev_hash: "imagehash.ImageHash | None",
+    curr_hash: "imagehash.ImageHash",
+    threshold: int,
+) -> bool:
+    """Decide whether the structured loop should OCR this frame.
+
+    Returns True (changed -> OCR) when there is no previous extraction to
+    compare against, or the current frame's dHash differs from the last-OCR'd
+    frame by MORE than `threshold`. This is the perceptual replacement for the
+    old exact SHA-256 dedup, which never matched on live camera frames (sensor
+    noise differs byte-for-byte every frame) and so re-OCR'd unchanged pages on
+    every timer tick.
+    """
+    if prev_hash is None:
+        return True
+    return (prev_hash - curr_hash) > threshold
+
+
 def get_session_metadata(session_id: str) -> dict[str, Any]:
     return _sessions.get(session_id, {"last_hashes": [], "changed_count": 0})
 
@@ -154,6 +248,39 @@ def reset_session_metadata(session_id: str) -> dict[str, Any]:
 def reset_http_ingest_metadata(session_id: str) -> None:
     """Clear rolling frame history used by POST /ingest-frame skip logic."""
     _http_ingest_last_two.pop(session_id, None)
+
+
+# WebSocket SHA-256 dedup — same algorithm as HTTP ingest
+_ws_ingest_last_two: dict[str, list[str]] = {}
+
+
+def should_process_ws_ingest(session_id: str, raw_base64: str) -> bool:
+    """
+    For WebSocket live frames: run OCR unless the current frame is byte-identical
+    to *both* of the last two submissions (SHA-256).
+
+    Same logic as should_process_http_ingest but uses a separate per-session buffer
+    so the two paths don't interfere with each other.
+    """
+    cur_sha = hashlib.sha256(raw_base64.encode("ascii")).hexdigest()
+    buf = _ws_ingest_last_two.setdefault(session_id, [])
+
+    if len(buf) < 2:
+        buf.append(cur_sha)
+        return True
+
+    last2, last1 = buf[-2], buf[-1]
+    if cur_sha == last2 == last1:
+        buf[:] = [last1, cur_sha]
+        return False
+
+    buf[:] = [last1, cur_sha]
+    return True
+
+
+def reset_ws_ingest_metadata(session_id: str) -> None:
+    """Clear rolling frame history used by WebSocket skip logic."""
+    _ws_ingest_last_two.pop(session_id, None)
 
 
 def should_process_http_ingest(session_id: str, raw_base64: str) -> bool:
