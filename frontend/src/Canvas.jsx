@@ -22,9 +22,9 @@ const Canvas = forwardRef(function Canvas(
     if (!canvas) return
     const ctx = canvas.getContext('2d')
     if (!ctx) return
-    ctx.fillStyle = '#2d2d44'
+    ctx.fillStyle = '#ffffff'
     ctx.fillRect(0, 0, canvas.width, canvas.height)
-    ctx.strokeStyle = '#e8e8e8'
+    ctx.strokeStyle = '#1a1a2e'
     ctx.lineWidth = 3
     ctx.lineCap = 'round'
   }, [])
@@ -121,7 +121,7 @@ const Canvas = forwardRef(function Canvas(
         onMouseMove={onMouseMove}
         onMouseUp={onMouseUp}
         onMouseLeave={onMouseLeave}
-        style={{ cursor: 'crosshair', display: 'block', background: '#2d2d44', borderRadius: 8 }}
+        style={{ cursor: 'crosshair', display: 'block', background: '#ffffff', borderRadius: 8, border: '1px solid #ccc' }}
       />
       <p style={{ marginTop: 8, fontSize: 14, color: '#888' }}>
         Draw prescription here. Transcription updates every ~1–2s while OCR is running.
